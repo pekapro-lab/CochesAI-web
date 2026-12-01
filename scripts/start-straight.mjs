@@ -108,7 +108,9 @@ const audio = await page.evaluate(async () => {
   }
   const racing1 = await drive()
   g.state = 'finished' // what the finish line does
-  await wait(1500)
+  // 2.7: con GL por software en la CI un fotograma puede tardar mucho; el silencio se aplica en el
+  // siguiente fotograma y luego se desvanece. Se espera hasta 5 s a que baje (si no baja, falla igual).
+  for (let t = 0; t < 50 && g.audio.engineLevel() >= 0.005; t++) await wait(100)
   const afterFinish = g.audio.engineLevel()
   g.exitToMenu()
   await wait(800)
