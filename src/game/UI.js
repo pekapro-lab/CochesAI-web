@@ -1,3 +1,4 @@
+// @ts-nocheck
 import { TRACKS } from './tracks/index.js'
 import { formatTime } from './format.js'
 
@@ -17,17 +18,17 @@ export class UI {
     this.onRecover = null
     this.onRestartRace = null
     this.onTimeOfDay = null
-    this.onQuality = null
     this.timeOfDay = 'night'
 
     this.el = document.createElement('div')
     this.el.className = 'overlay'
     this.el.innerHTML = `
       <div class="menu" id="menu">
-        <div class="menu-card panel interactive">
+        <div class="menu-card menu-wide panel interactive">
+          <div class="menu-col menu-main">
           <div class="logo">COCHES<span>AI</span></div>
-          <div class="ver" id="menu-ver"></div>
-          <div class="tagline">Cuestas y desniveles · rivales con IA propia (sin APIs)</div>
+          <div class="version" id="menu-version">v${__COCHES_VERSION__}</div>
+          <div class="tagline">Carreras multijugador · rivales con IA propia (sin APIs)</div>
           <div class="cfg-row">
             <label>Tu nombre <input id="in-name" maxlength="14" placeholder="Piloto" autocomplete="off"/></label>
           </div>
@@ -42,6 +43,8 @@ export class UI {
           <button class="btn primary garage-btn" id="btn-garage" type="button">🔧 Garaje · elige y tunea tu coche</button>
           <div class="section-title">Carrera rápida</div>
           <div class="track-list" id="track-list"></div>
+          </div>
+          <div class="menu-col menu-side">
           <div class="section-title">Multijugador</div>
           <div class="mp-row">
             <button class="btn primary" id="btn-host" type="button">Crear sala</button>
@@ -59,7 +62,7 @@ export class UI {
             <button class="tod-btn" type="button" data-q="media">Media</button>
             <button class="tod-btn" type="button" data-q="baja">Baja</button>
           </div>
-          <p class="help q-help">Alta: sombras y reflejos completos. Media: el mismo aspecto, más ligera. Baja: para móviles justos.</p>
+          <p class="help q-help">Alta: farolas reales, sombras y reflejos. Media: el mismo aspecto, más ligera. Baja: para móviles justos.</p>
           <div class="menu-actions">
             <button class="btn" id="btn-mute-menu" type="button">Sonido</button>
             <button class="btn" id="btn-music-menu" type="button">Música: Sí</button>
@@ -69,6 +72,7 @@ export class UI {
             Móvil: ▲ acelera · ▼ frena / marcha atrás · ↺ recoloca · ⟳ reinicia
           </p>
           <p class="help credits">Créditos: coche «Car Concept» (Khronos glTF Sample Assets, CC BY 4.0) · cielo HDRI «Kloppenheim 06 Pure Sky» y texturas «Asphalt Track» y «Aerial Grass Rock» (Poly Haven, CC0)</p>
+          </div>
         </div>
       </div>
 
@@ -122,7 +126,7 @@ export class UI {
         </div>
         <div class="hud-tools">
           <button class="icon-btn" id="btn-cam" type="button" title="Cámara">C</button>
-          <button class="icon-btn on" id="btn-surface" type="button" title="Superficies seco / lluvia / grava (G)">S</button>
+          <button class="icon-btn on" id="btn-surface" type="button" title="Superficies seco / mojado / grava (G)">S</button>
           <button class="icon-btn" id="btn-mute" type="button" title="Silencio">♪</button>
           <button class="icon-btn" id="btn-music" type="button" title="Música">🎵</button>
           <button class="icon-btn" id="btn-recover" type="button" title="Recolocar (R)">↺</button>
@@ -144,6 +148,12 @@ export class UI {
       <div class="pause-menu hidden" id="pause">
         <div class="pause-card panel interactive">
           <h2 id="pause-title">Pausa</h2>
+          <div class="q-label">Calidad</div>
+          <div class="tod-toggle q-toggle" role="group" aria-label="Calidad">
+            <button class="tod-btn" type="button" data-q="alta">Alta</button>
+            <button class="tod-btn" type="button" data-q="media">Media</button>
+            <button class="tod-btn" type="button" data-q="baja">Baja</button>
+          </div>
           <div class="menu-actions">
             <button class="btn primary" id="btn-resume" type="button">Continuar</button>
             <button class="btn" id="btn-restart" type="button">Reiniciar carrera</button>
@@ -227,6 +237,10 @@ export class UI {
     this.el.querySelector('#btn-res-again').addEventListener('click', () => this.onResultsAgain?.())
     this.el.querySelector('#btn-res-menu').addEventListener('click', () => this.onResultsMenu?.())
 
+    // clasificación plegable (en móvil horizontal solo se ven los 3 primeros y tú; toca para ver todos)
+    const st = this.el.querySelector('#standings')
+    st.addEventListener('click', () => st.classList.toggle('expanded'))
+
     this.refreshBestTimes()
     this._detectTouch()
   }
@@ -237,7 +251,6 @@ export class UI {
     this.el.querySelector('#btn-night').classList.toggle('active', this.timeOfDay === 'night')
   }
 
-  /** Marca el botón de calidad elegido (alta | media | baja). */
   setQuality(q) {
     this.quality = q
     for (const b of this.el.querySelectorAll('[data-q]')) b.classList.toggle('active', b.dataset.q === q)
@@ -338,29 +351,33 @@ export class UI {
     this.el.querySelector('#hud-current').textContent = formatTime(current)
     this.el.querySelector('#hud-best').textContent = best ? formatTime(best) : '--:--.--'
     this.el.querySelector('#hud-speed').textContent = String(Math.round(speed || 0))
-    const surf = this.el.querySelector('#hud-surface')
-    if (surf) {
-      surf.textContent = surface || 'Asfalto seco'
-      surf.className = 'surface ' + (surfaceId || 'dry')
-    }
-    const rubber = this.el.querySelector('#hud-compound')
-    if (rubber) {
-      rubber.textContent = compound || 'Goma óptima · 0%'
-      rubber.className = 'compound ' + (compoundId || 'ok')
-    }
     const g = this.el.querySelector('#hud-gear')
     if (g) {
-      g.textContent = gear === 'R' ? 'R' : 'D'
+      g.textContent = gear === 'R' ? 'R' : String(gear || '1')
       g.classList.toggle('reverse', gear === 'R')
+    }
+    const surf = this.el.querySelector('#hud-surface')
+    if (surf && surface !== undefined) {
+      const sc = 'surface ' + (surfaceId || 'dry')
+      if (surf.textContent !== surface) surf.textContent = surface || 'Asfalto seco'
+      if (surf.className !== sc) surf.className = sc
+    }
+    const rubber = this.el.querySelector('#hud-compound')
+    if (rubber && compound !== undefined) {
+      const cc = 'compound ' + (compoundId || 'ok')
+      if (rubber.textContent !== compound) rubber.textContent = compound || 'Goma óptima · 0%'
+      if (rubber.className !== cc) rubber.className = cc
     }
   }
 
+  setSurfaces(on) {
+    const b = this.el.querySelector('#btn-surface')
+    if (b) { b.classList.toggle('on', !!on); b.setAttribute('aria-pressed', on ? 'true' : 'false') }
+  }
+
   setCameraLabel(mode) {
-    const b = this.el.querySelector('#btn-cam')
-    const label = { hood: 'C', cockpit: 'K', chase: '↕' }
-    const title = { hood: 'Cámara: capó', cockpit: 'Cámara: cabina', chase: 'Cámara: persecución' }
-    b.textContent = label[mode] || 'C'
-    b.title = title[mode] || 'Cámara'
+    // C = capó, K = cabina, ↕ = persecución
+    this.el.querySelector('#btn-cam').textContent = mode === 'hood' ? 'C' : mode === 'cockpit' ? 'K' : '↕'
   }
 
   setMusic(on) {

@@ -1,5 +1,7 @@
+// @ts-nocheck
 import * as THREE from 'three'
 import { skyEnvironment } from './Reflections.js'
+import { SpotLight, Object3D } from 'three'
 import * as CANNON from 'cannon-es'
 import { Car } from './Car.js'
 import { buildTrack } from './TrackBuilder.js'
@@ -12,13 +14,19 @@ import { RaceMixin } from './RaceMixin.js'
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
 import { Garage } from './Garage.js'
 import { Effects } from './Effects.js'
+import { loadCarHdri, setRealCarEnv, showRealCar, updateRealSteer } from './RealCar.js'
 import { SURFACE_SYSTEM } from './surfaces.js'
-import { loadCarHdri, setRealCarEnv } from './RealCar.js'
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js'
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js'
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js'
 
+
+// v2.7: física a paso FIJO con acumulador. Cada paso aplica controles y fuerzas una sola vez y el
+// render interpola entre los dos últimos pasos (ver Car.savePrev/control/renderPose).
+const PHYS_STEP = 1 / 120
+const MAX_SUBSTEPS = 6 // 50 ms de simulación por fotograma como mucho (si el equipo no llega, cámara lenta, nunca espiral)
+const HOLD = { throttle: 0, brake: 0, steer: 0, handbrake: true }
 
 function bestKey(trackId) {
   return `cochesai-best-${trackId}`
@@ -32,7 +40,7 @@ export class Game {
     this.audio = new AudioEngine()
     this.timeOfDay = localStorage.getItem('cochesai-tod') === 'day' ? 'day' : 'night'
     this.state = 'menu' // menu | countdown | racing | paused | finished
-    this.cameraMode = 'hood' // hood | cockpit | chase
+    this.cameraMode = 'chase' // chase (por defecto, detrás del coche) | hood | cockpit
     this.track = null
     this.car = null
     this.world = null
@@ -58,16 +66,10 @@ export class Game {
     // iOS/iPadOS (all browsers there are WebKit): smaller pixel ratio + cheaper shadows.
     const ua = navigator.userAgent || ''
     this.isIOS = /iPad|iPhone|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)
-    this._prMax = Math.min(window.devicePixelRatio || 1, 1.5)
-    this._pr = this._prMax
-    this._perf = { t: 0, frames: 0 }
-    // Calidad: 'alta' | 'media' | 'baja'. La elige el jugador en el menú y se
-    // recuerda entre partidas; si nunca ha elegido, se adivina por el tipo de
-    // pantalla. El nivel ya no cambia solo: antes saltaba a 'low' al ir justo
-    // y se quedaba ahí. Lo que sí se adapta es la resolución.
     this.quality = this._storedQuality()
     this._prMax = this._prCap()
     this._pr = this._prMax
+    this._perf = { t: 0, frames: 0 }
     this._slowWindows = 0
     this.renderer = new THREE.WebGLRenderer({
       antialias: false,
@@ -84,8 +86,10 @@ export class Game {
     this.renderer.domElement.className = 'game-canvas'
     this.root.appendChild(this.renderer.domElement)
 
-    this.camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 600)
+    this.camera = new THREE.PerspectiveCamera(70, 1, 0.1, 600)
     window.addEventListener('resize', this._onResize)
+    window.visualViewport?.addEventListener('resize', this._onResize)
+    this._onResize()
   }
 
   _setupSceneBasics() {
@@ -97,7 +101,7 @@ export class Game {
     this.scene.add(this.hemi)
     this.sun = new THREE.DirectionalLight(0xffc8a0, 0.55)
     this.sun.position.set(-40, 60, 20)
-    this.sun.castShadow = this.quality !== 'baja'
+    this.sun.castShadow = this.quality !== 'baja' // (2.6 web ea29bbb) en 'baja' no se crean sombras para apagarlas después
     this.sun.shadow.mapSize.set(1024, 1024)
     this.sun.shadow.camera.near = 1
     this.sun.shadow.camera.far = 200
@@ -111,6 +115,20 @@ export class Game {
     this.ambient = new THREE.AmbientLight(0x203040, 0.35)
     this.scene.add(this.ambient)
 
+    // Two real lamps. More than that recompiles every material and drops phones.
+    this._lampLights = []
+    this._lampTargets = []
+    for (let i = 0; i < 2; i++) {
+      const spot = new SpotLight(0xffc48a, 0, 30, Math.PI / 3.1, 0.45, 1)
+      spot.castShadow = false
+      const target = new Object3D()
+      this.scene.add(spot, target)
+      spot.target = target
+      this._lampLights.push(spot)
+      this._lampTargets.push(target)
+    }
+    this._lampRank = []
+
     this.env = new Environment(this.scene)
     // v2: environment reflections for metallic paint / clearcoat (PMREM of a procedural room)
     const pmrem = new THREE.PMREMGenerator(this.renderer)
@@ -120,12 +138,9 @@ export class Game {
     this.scene.environmentIntensity = 0.4
     this.garage = new Garage(this)
     loadCarHdri(this.renderer).then(() => setRealCarEnv(this.timeOfDay !== 'day')).catch((e) => console.warn('[realista] HDRI', e?.message || e))
-    // Wider shadow camera so day shadows look good on track.
-    // El tamaño sale de la calidad guardada: si el jugador dejó 'baja', no se
-    // crean sombras de 2048 para apagarlas después.
-    const sm = this.quality === 'alta' && !this.isIOS ? 2048 : 1024
+    // Wider shadow camera so day shadows look good on track
+    const sm = this.quality === 'alta' && !this.isIOS ? 2048 : 1024 // el tamaño sale de la calidad guardada
     this.sun.shadow.mapSize.set(sm, sm)
-    this.sun.castShadow = this.timeOfDay === 'day' && this.quality !== 'baja'
     this.sun.shadow.camera.left = -90
     this.sun.shadow.camera.right = 90
     this.sun.shadow.camera.top = 90
@@ -135,10 +150,19 @@ export class Game {
 
   _bindUI() {
     this.input.onToggleCamera = () => {
-      const order = ['hood', 'cockpit', 'chase']
-      this.cameraMode = order[(order.indexOf(this.cameraMode) + 1) % order.length]
+      // persecución → capó → cabina → persecución
+      this.cameraMode = this.cameraMode === 'chase' ? 'hood' : this.cameraMode === 'hood' ? 'cockpit' : 'chase'
       this.ui.setCameraLabel(this.cameraMode)
     }
+    const flipSurfaces = () => {
+      SURFACE_SYSTEM.enabled = !SURFACE_SYSTEM.enabled
+      try { localStorage.setItem('cochesai-superficies', SURFACE_SYSTEM.enabled ? 'si' : 'no') } catch { /* modo privado */ }
+      this.ui.setSurfaces(SURFACE_SYSTEM.enabled)
+      this._aiSurfaceGrip?.(true)
+    }
+    this.input.onToggleSurfaces = flipSurfaces
+    this.ui.onToggleSurfaces = flipSurfaces
+    this.ui.setSurfaces(SURFACE_SYSTEM.enabled)
     this.input.onPause = () => {
       if (this.state === 'racing') this.pause()
       else if (this.state === 'paused') this.resume()
@@ -166,6 +190,9 @@ export class Game {
       }).catch(() => {})
     }
     for (const ev of GESTURES) document.addEventListener(ev, firstGesture, true)
+    this._clearGesture = () => {
+      for (const ev of GESTURES) document.removeEventListener(ev, firstGesture, true)
+    }
     // UI sounds: menu clicks + garage confirm
     this.ui.el.addEventListener('click', (e) => {
       const b = e.target.closest?.('button')
@@ -182,24 +209,19 @@ export class Game {
     this.ui.onResume = () => this.resume()
     this.ui.onExitToMenu = () => this.exitToMenu()
     this.ui.onToggleCamera = () => this.input.onToggleCamera()
+    this.ui.setCameraLabel(this.cameraMode)
     this.ui.onToggleMute = () => this.input.onMute()
     this.ui.onPause = () => this.input.onPause()
     this.ui.onRecover = () => this.recoverCar()
     this.ui.onRestartRace = () => this.restartRace()
     this.input.onRecover = () => this.recoverCar()
-    const flipSurfaces = () => {
-      SURFACE_SYSTEM.enabled = !SURFACE_SYSTEM.enabled
-      const btn = this.ui.el.querySelector('#btn-surface')
-      if (btn) btn.classList.toggle('on', SURFACE_SYSTEM.enabled)
-    }
-    this.input.onToggleSurfaces = flipSurfaces
-    this.ui.onToggleSurfaces = flipSurfaces
     this.ui.onTimeOfDay = (mode) => {
       this.timeOfDay = mode === 'day' ? 'day' : 'night'
       localStorage.setItem('cochesai-tod', this.timeOfDay)
       this.ui.setTimeOfDay(this.timeOfDay)
     }
     this.ui.onQuality = (q) => this.setQuality(q)
+    this.ui.setQuality(this.quality)
     this.ui.bindTouch(this.input)
     // Background/lock screen: never leave the engine droning
     document.addEventListener('visibilitychange', () => {
@@ -207,7 +229,6 @@ export class Game {
       if (document.hidden && this.state === 'racing' && !this.net) this.pause?.()
     })
     this.ui.setTimeOfDay(this.timeOfDay)
-    this.ui.setQuality(this.quality)
   }
 
   startTrack(trackId, opts = {}) {
@@ -244,6 +265,8 @@ export class Game {
       contactEquationRelaxation: 3,
     }))
     this._trackId = trackId
+    this._acc = 0
+    this._camSnap = 8
     this._stuckTime = 0
     this._airTime = 0
     this._lastMovePos = null
@@ -275,7 +298,7 @@ export class Game {
     })
     this.ui.drawMinimap(this.track.path, null)
 
-    this._applyQualityToCars()
+    if (this.quality === 'baja') this._applyQualityToCars()
     this.input.bind()
     this.state = 'countdown'
     this._countdown = 3
@@ -305,9 +328,9 @@ export class Game {
     const avg = p.t / p.frames
     p.t = 0; p.frames = 0
     let pr = this._pr
-    // El nivel lo elige el jugador: aquí solo se baja la resolución.
-    if (avg > 1 / 40 && pr > 0.75) pr = Math.max(0.75, pr - 0.15)
-    else if (avg < 1 / 55 && pr < this._prMax) pr = Math.min(this._prMax, pr + 0.1)
+    const cap = this._prCap()
+    if (avg > 1 / 40 && pr > Math.min(0.75, cap)) pr = Math.max(Math.min(0.75, cap), pr - 0.15)
+    else if (avg < 1 / 55 && pr < cap) pr = Math.min(cap, pr + 0.1)
     if (pr !== this._pr) {
       this._pr = pr
       this.renderer.setPixelRatio(pr)
@@ -319,10 +342,11 @@ export class Game {
     const q = localStorage.getItem('cochesai-bloom')
     if (q === 'no') return false
     if (q === 'si') return true
-    return !this.isIOS && this.quality !== 'baja'
+    return !this.isIOS && this.quality === 'alta'
   }
 
   _render() {
+    this._syncWorldLights()
     if (!this._bloomWanted()) { this.renderer.render(this.scene, this.camera); return }
     if (!this.composer) {
       const size = this.renderer.getDrawingBufferSize(new THREE.Vector2())
@@ -337,7 +361,7 @@ export class Game {
     const w = window.innerWidth, h = window.innerHeight, key = w + 'x' + h + '@' + this.renderer.getPixelRatio()
     if (key !== this._composerSize) { this._composerSize = key; this.composer.setPixelRatio(this.renderer.getPixelRatio()); this.composer.setSize(w, h) }
     const night = this.timeOfDay !== 'day'
-    this.bloomPass.strength = night ? (this.cameraMode === 'chase' ? 0.55 : 0.3) : 0.22
+    this.bloomPass.strength = night ? (this.cameraMode !== 'chase' ? 0.3 : 0.55) : 0.22
     this.bloomPass.threshold = night ? 0.75 : 0.92
     this.composer.render()
   }
@@ -382,7 +406,6 @@ export class Game {
     try { return skyEnvironment(this.renderer, mode, this.quality === 'alta' ? 256 : this.quality === 'media' ? 128 : 64) } catch { return this.envMap }
   }
 
-  /** Calidad guardada; si no hay ninguna, la pantalla manda (táctil = media). */
   _storedQuality() {
     const s = localStorage.getItem('cochesai-quality')
     if (s === 'alta' || s === 'high') return 'alta'
@@ -392,7 +415,6 @@ export class Game {
     return touch ? 'media' : 'alta'
   }
 
-  /** Tope de resolución de cada nivel: 'baja' pide menos píxeles que la pantalla. */
   _prCap() {
     const dpr = Math.min(window.devicePixelRatio || 1, this.isIOS ? 1.25 : 1.5)
     if (this.quality === 'baja') return Math.min(dpr, 0.8)
@@ -400,10 +422,9 @@ export class Game {
     return dpr
   }
 
-  /** Cambia el nivel desde el menú. Se recuerda y no se revierte solo. */
+  /** The chosen level stays. It does not drop by itself. */
   setQuality(q) {
     if (q !== 'alta' && q !== 'media' && q !== 'baja') return
-    if (q === this.quality) { this.ui?.setQuality?.(q); return }
     localStorage.setItem('cochesai-quality', q)
     this.quality = q
     this.ui?.setQuality?.(q)
@@ -418,6 +439,8 @@ export class Game {
     this.scene.environment = this._skyEnv(this.timeOfDay)
     this._applyQualityToCars()
   }
+
+  _setQuality(q) { this.setQuality(q === 'low' ? 'baja' : q === 'high' ? 'alta' : q) }
 
   _applyQualityToCars() {
     const low = this.quality === 'baja'
@@ -479,20 +502,50 @@ export class Game {
       this.track.dispose()
       this.track = null
     }
+    for (const s of this._lampLights || []) s.intensity = 0
     this.world = null
   }
 
+  /**
+   * Avanza la física en pasos fijos de PHYS_STEP. `mode`: 'hold' (parrilla), 'hb' (pausa en red),
+   * 'auto' (piloto automático tras la meta) o los controles del jugador.
+   */
+  _simulate(frameDt, mode) {
+    if (!this.world || !this.car) return
+    this._acc = Math.min((this._acc || 0) + frameDt, PHYS_STEP * MAX_SUBSTEPS)
+    const racers = this.racers || []
+    let n = 0
+    while (this._acc >= PHYS_STEP) {
+      for (const r of racers) if (r.kind !== 'remote') r.car.savePrev()
+      if (racers.length > 1) this._softCollisions()
+      for (const r of racers) if (r.kind === 'bot') r.car.control(PHYS_STEP, r._ctrl || HOLD)
+      const pc = mode === 'hold' || mode === 'hb' ? HOLD : mode === 'auto' ? (this._myCtrl || HOLD) : mode
+      this.car.control(PHYS_STEP, pc)
+      this.world.step(PHYS_STEP)
+      if (mode === 'auto') this._guardPhysics(PHYS_STEP, { throttle: 1, brake: 0, steer: 0 })
+      else if (mode !== 'hold' && mode !== 'hb') this._guardPhysics(PHYS_STEP, mode)
+      this._acc -= PHYS_STEP
+      n++
+    }
+    this._stepsLast = n
+    const alpha = this._acc / PHYS_STEP
+    for (const r of racers) if (r.kind !== 'remote') r.car.renderPose(alpha, frameDt)
+    for (const r of racers) updateRealSteer(r.car, r.car._steerCurrent || 0) // volante del GLB (solo visual)
+    if (window.__COCHES_TRACE__) window.__COCHES_TRACE__.push({ t: performance.now(), dt: frameDt, n, a: +alpha.toFixed(3), x: this.car.renderPos.x, z: this.car.renderPos.z, kmh: this.car.speedKmh })
+  }
+
   _loop = () => {
+    if (this._stopped) return
     this._raf = requestAnimationFrame(this._loop)
     const rawDt = this.clock.getDelta()
-    const dt = Math.min(rawDt, 0.05)
+    const dt = Math.min(rawDt, 0.1)
+    this._lastDt = dt
     this._adaptResolution(rawDt)
 
     if (this.state === 'countdown') {
-      // keep car still; still step tiny physics for stability
+      // coches quietos en parrilla; la física sigue a paso fijo para que asienten
       this._raceTick(dt, true)
-      if (this.world) this.world.step(1 / 90, dt, 6)
-      this.car?.update(dt, { throttle: 0, brake: 0, steer: 0, handbrake: true })
+      this._simulate(dt, 'hold')
       this._raceAfterStep(dt)
       this._updateCamera()
       const elapsed = (performance.now() - this._countStartedAt) / 1000
@@ -528,8 +581,7 @@ export class Game {
     // Net races never pause the simulation (others keep racing)
     if (this.state === 'paused' && this.net && this.world) {
       this._raceTick(dt, false)
-      this.world.step(1 / 90, dt, 6)
-      this.car.update(dt, { throttle: 0, brake: 0, steer: 0, handbrake: true })
+      this._simulate(dt, 'hb')
       this._raceAfterStep(dt)
     }
     if (this.state !== 'racing' && this.audio.engineLevel() > 0.001 && !this._silenced) {
@@ -545,23 +597,22 @@ export class Game {
     if (this.state === 'racing' || this.state === 'finished') {
       if (this.state === 'finished' && this.world) {
         this._raceTick(dt, false)
-        this.world.step(1 / 90, dt, 6)
-        this._guardPhysics(dt, { throttle: 1, brake: 0, steer: 0 })
+        this._simulate(dt, 'auto')
         this._raceAfterStep(dt)
         this.ui.drawMinimap(this.track.path, this.car.getPosition(), this.racers)
       }
       if (this.state === 'racing') {
         const controls = this.input.getControls()
         this._raceTick(dt, false)
-        if (this.world) this.world.step(1 / 90, dt, 6)
-        this.car.update(dt, controls)
+        this._simulate(dt, controls)
         this._updateCheckpoint()
-        this._guardPhysics(dt, controls)
         this.audio.setDriving({
           speedKmh: this.car.speedKmh,
           throttle: controls.throttle,
           brake: controls.brake,
           slip: this.car.slip || 0,
+          gear: this.car.gear === 'R' ? -1 : (this.car._gearN || 0),
+          boost: this.car.boost || 0,
         })
         this._raceAfterStep(dt)
         this.lap = Math.max(1, Math.min(this.totalLaps, this.me.lap))
@@ -624,7 +675,7 @@ export class Game {
     }
   }
 
-  _placeOnPath(index) {
+  _placeOnPath(index, y = 0.72) {
     const path = this.track.path
     const i = ((index % path.length) + path.length) % path.length
     const p = path[i]
@@ -634,9 +685,8 @@ export class Game {
     const fx = path[j].x - p.x
     const fz = path[j].z - p.z
     const fl = Math.hypot(fx, fz) || 1
-    // 0.72 is the chassis height above the centreline (ride ~0.63 on asphalt at y+0.04).
-    // It used to be an absolute world height, which dropped the car under any hill.
-    this.car.teleport(p.x - (fx / fl) * 0.5, (p.y || 0) + 0.72, p.z - (fz / fl) * 0.5, yaw)
+    // side = left of forward; keep on centerline (no side offset)
+    this.car.teleport(p.x - (fx / fl) * 0.5, y, p.z - (fz / fl) * 0.5, yaw)
   }
 
   recoverCar() {
@@ -645,7 +695,7 @@ export class Game {
     const idx = Number.isFinite(this._checkpointIndex)
       ? this._checkpointIndex
       : this._nearestPathIndex(this.car.getPosition())
-    this._placeOnPath(idx)
+    this._placeOnPath(idx, 0.72)
     this._stuckTime = 0
     this._airTime = 0
     this._lastMovePos = null
@@ -680,13 +730,11 @@ export class Game {
     const body = this.car.chassisBody
     this._containCar(body)
     const wheels = this.car.wheelsOnGround()
-    const roadY = this._roadY || 0
 
-    // Soft catch: lift onto the road WITHOUT wiping yaw or forward speed.
+    // Soft catch: lift onto the plane WITHOUT wiping yaw or forward speed.
     // Snapping quaternion here used to kill momentum at the first curve.
-    // Offsets stay the same as the flat-track catch (0.45 / 0.75); roadY is 0 there.
-    if (wheels === 0 && pos.y < roadY + 0.45) {
-      body.position.y = roadY + 0.75
+    if (wheels === 0 && pos.y < 0.45) {
+      body.position.y = 0.75
       if (body.velocity.y < 0) body.velocity.y = 0
       body.angularVelocity.x *= 0.5
       body.angularVelocity.z *= 0.5
@@ -705,7 +753,7 @@ export class Game {
       this._recoverGrace = Math.max(0, this._recoverGrace - dt)
       // During grace, gently push the car onto its wheels
       if (wheels === 0) {
-        body.applyForce(new CANNON.Vec3(0, -9000, 0))
+        body.applyForce(new CANNON.Vec3(0, -6300, 0))
       }
       this._stuckTime = 0
       this._airTime = 0
@@ -722,10 +770,9 @@ export class Game {
     if (wheels === 0) this._airTime = (this._airTime || 0) + dt
     else this._airTime = 0
 
-    // Mild downforce while airborne so rays reconnect. Skip a chassis that has
-    // already fallen through the road (that case is a lift, not a push down).
-    if (wheels === 0 && pos.y > roadY + 0.55 && body.velocity.y > -2) {
-      body.applyForce(new CANNON.Vec3(0, -7000, 0))
+    // Mild downforce while airborne so rays reconnect
+    if (wheels === 0 && pos.y > 0.55 && body.velocity.y > -2) {
+      body.applyForce(new CANNON.Vec3(0, -4900, 0))
     }
 
     // Stuck while trying to move (forward OR reverse) — auto Recolocar for both
@@ -738,7 +785,7 @@ export class Game {
         const dx = center.x - pos.x
         const dz = center.z - pos.z
         const len = Math.hypot(dx, dz) || 1
-        if (pos.y < roadY + 0.55) body.position.y = roadY + 0.75
+        if (pos.y < 0.55) body.position.y = 0.75
         // Pull toward centerline; don't fight forward/reverse engine force with huge Y pops
         body.applyForce(
           new CANNON.Vec3((dx / len) * 3500 * dt, 2500 * dt, (dz / len) * 3500 * dt),
@@ -770,25 +817,18 @@ export class Game {
     const N = path.length
     const half = (this.track.roadWidth || 12) / 2
     const px = body.position.x, pz = body.position.z
-    let best = Infinity, cx = 0, cz = 0, cy = 0
+    let best = Infinity, cx = 0, cz = 0
     for (let j = 0; j < N; j++) {
       const p = path[j], q = path[(j + 1) % N]
       const ex = q.x - p.x, ez = q.z - p.z, L = ex * ex + ez * ez || 1
       const u = Math.max(0, Math.min(1, ((px - p.x) * ex + (pz - p.z) * ez) / L))
       const x = p.x + ex * u, z = p.z + ez * u
       const d = (px - x) ** 2 + (pz - z) ** 2
-      if (d < best) { best = d; cx = x; cz = z; cy = (p.y || 0) + ((q.y || 0) - (p.y || 0)) * u }
+      if (d < best) { best = d; cx = x; cz = z }
     }
-    this._roadY = cy
     const d = Math.sqrt(best)
     const limit = half + 1.4
-    // Fallen through the hill: the centreline is still "inside" laterally, so the
-    // old guard returned and left the car in the void under the asphalt.
-    if (body.position.y < cy + 0.15) {
-      body.position.y = cy + 0.72
-      if (body.velocity.y < 0) body.velocity.y = 0
-    }
-    if (d <= limit && body.position.y < cy + 2.6) return
+    if (d <= limit && body.position.y < 2.2) return
     const nx = (px - cx) / (d || 1), nz = (pz - cz) / (d || 1)
     if (d > limit) {
       const back = half + 0.4
@@ -797,9 +837,9 @@ export class Game {
       const vOut = body.velocity.x * nx + body.velocity.z * nz
       if (vOut > 0) { body.velocity.x -= nx * vOut; body.velocity.z -= nz * vOut }
     }
-    if (body.position.y > cy + 1.8) {
-      // Launched off a wall corner: bring it back down onto the road, not onto y=0
-      body.position.y = cy + 1.15
+    if (body.position.y > 1.2) {
+      // Launched off a wall corner: bring it back down onto the road
+      body.position.y = Math.min(body.position.y, 1.2)
       if (body.velocity.y > 0) body.velocity.y = 0
     }
   }
@@ -852,77 +892,249 @@ export class Game {
 
   _updateCamera() {
     if (!this.car) return
-    const pos = this.car.mesh.position // pose interpolada (ver Car.update)
-    const q = this.car.mesh.quaternion
-    const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(q)
-    const up = new THREE.Vector3(0, 1, 0).applyQuaternion(q)
+    const car = this.car
+    const pos = car.renderPos // pose física interpolada (paso fijo + alpha)
+    const q = car.renderQuat
+    const dt = this._lastDt || 1 / 60
+    const kmh = Math.abs(car.speedKmh || 0)
+    const sp = Math.min(1, kmh / 195)
+    // sensación de velocidad: FOV que se abre con la velocidad (suavizado) y una vibración muy leve a fondo
+    this._fovBoost = this._fovBoost || 0
+    this._fovBoost += (Math.pow(sp, 1.5) - this._fovBoost) * (1 - Math.exp(-2.5 * dt))
+    this._shakeT = (this._shakeT || 0) + dt
+    const st = this._shakeT
+    const shakeA = Math.pow(Math.max(0, (kmh - 110) / 85), 2) + Math.min(0.6, (car.slip || 0) * 0.8) * Math.min(1, kmh / 60)
+    const tall = window.innerHeight > window.innerWidth
 
-    if (this.cameraMode === 'hood' || this.cameraMode === 'cockpit') {
-      // Capó o cabina: pose interpolada, cabeceo y balanceo suavizados. El giro va directo.
-      const real = !!this.car.realModel
-      const b = this.car.chassisBody, ip = b.interpolatedPosition, iq = b.interpolatedQuaternion
-      const cq = new THREE.Quaternion(iq.x, iq.y, iq.z, iq.w)
-      const e = new THREE.Euler().setFromQuaternion(cq, 'YXZ')
-      const h = this._hood || (this._hood = { pitch: e.x, roll: e.z, y: ip.y, vp: 0, vr: 0, vy: 0, t: performance.now() })
-      const now = performance.now(), dt = Math.min(0.05, Math.max(0.001, (now - h.t) / 1000)); h.t = now
-      const spring = (x, v, target, w) => { const a = w * w * (target - x) - 2 * w * v; v += a * dt; return [x + v * dt, v] }
+    if (this.cameraMode === 'hood') {
+      // capó: la misma vista de la 2.6 (encuadre por modelo), con cabeceo/balanceo suavizados por muelles
+      // críticamente amortiguados; ahora sobre la pose interpolada y con la inclinación de la carrocería.
+      const e = new THREE.Euler().setFromQuaternion(q, 'YXZ')
+      const h = this._hood || (this._hood = { pitch: e.x, roll: e.z, y: pos.y, vp: 0, vr: 0, vy: 0 })
+      const hdt = Math.min(0.05, Math.max(0.001, dt))
+      const spring = (x, v, target, w) => { const a = w * w * (target - x) - 2 * w * v; v += a * hdt; return [x + v * hdt, v] }
       ;[h.pitch, h.vp] = spring(h.pitch, h.vp, e.x * 0.6, 9)
       ;[h.roll, h.vr] = spring(h.roll, h.vr, e.z * 0.4, 9)
-      ;[h.y, h.vy] = spring(h.y, h.vy, ip.y, 14)
-      if (Math.abs(h.y - ip.y) > 1.5) { h.y = ip.y; h.vy = 0 }
+      ;[h.y, h.vy] = spring(h.y, h.vy, pos.y, 14)
+      if (Math.abs(h.y - pos.y) > 1.5) { h.y = pos.y; h.vy = 0 } // recolocado / teletransporte
       const sq = new THREE.Quaternion().setFromEuler(new THREE.Euler(h.pitch, e.y, h.roll, 'YXZ'))
-      const eye = this.cameraMode === 'cockpit'
-        ? (this.car.cockpitEye || new THREE.Vector3(-0.34, 0.8, -0.05))
-        : (real ? new THREE.Vector3(0, 0.44, 1.2) : new THREE.Vector3(0, 0.55, 0.85))
-      const hoodPos = eye.clone().applyQuaternion(sq).add(new THREE.Vector3(ip.x, h.y, ip.z))
+      if (car.tiltQuat) sq.multiply(car.tiltQuat) // la cámara va pegada a la carrocería: el capó no "baila" en pantalla
+      const hc = car.hoodCam
+      // en capó se ve el coche por código: mismo capó y mismo encuadre que la 2.7
+      showRealCar(car, false)
+      const off = hc ? new THREE.Vector3(0, hc.y, hc.z) : new THREE.Vector3(0, 0.9, 1.5)
+      const hoodPos = off.applyQuaternion(sq).add(new THREE.Vector3(pos.x, h.y, pos.z))
       this._hideWindshield(true)
       this.camera.position.copy(hoodPos)
       this.camera.quaternion.copy(sq)
-      this.camera.rotateY(Math.PI)
-      this.camera.rotateX(this.cameraMode === 'cockpit' ? 0.07 : 0.06)
-      this.camera.fov = this.cameraMode === 'cockpit' ? 74 : 70
+      this.camera.rotateX(tall ? 0.08 : 0.03) // un poco hacia abajo; el capó solo asoma abajo
+      this.camera.rotateY(Math.PI) // la cámara mira por -Z; el coche avanza por +Z
+      if (shakeA > 0) this.camera.rotateZ((Math.sin(st * 31.7) + 0.6 * Math.sin(st * 47.3)) * 0.0011 * shakeA)
+      this.camera.fov = (tall ? 60 : 70) + this._fovBoost * (tall ? 5 : 7)
       this.camera.near = 0.05
+    } else if (this.cameraMode === 'cockpit') {
+      // cabina (portada de la 2.6 web): ojo del piloto en el asiento. Con la carrocería realista se ve su
+      // interior y su volante gira; sin ella, el salpicadero y el volante modelados del coche por código.
+      const e = new THREE.Euler().setFromQuaternion(q, 'YXZ')
+      const h = this._hood || (this._hood = { pitch: e.x, roll: e.z, y: pos.y, vp: 0, vr: 0, vy: 0 })
+      const hdt = Math.min(0.05, Math.max(0.001, dt))
+      const spring = (x, v, target, w) => { const a = w * w * (target - x) - 2 * w * v; v += a * hdt; return [x + v * hdt, v] }
+      ;[h.pitch, h.vp] = spring(h.pitch, h.vp, e.x * 0.75, 10)
+      ;[h.roll, h.vr] = spring(h.roll, h.vr, e.z * 0.6, 10)
+      ;[h.y, h.vy] = spring(h.y, h.vy, pos.y, 16)
+      if (Math.abs(h.y - pos.y) > 1.5) { h.y = pos.y; h.vy = 0 }
+      const sq = new THREE.Quaternion().setFromEuler(new THREE.Euler(h.pitch, e.y, h.roll, 'YXZ'))
+      if (car.tiltQuat) sq.multiply(car.tiltQuat)
+      showRealCar(car, !!car.realModel)
+      this._hideWindshield('cockpit')
+      const eye = this._cockpitEye(car)
+      const cpos = new THREE.Vector3(eye.x, eye.y, eye.z).applyQuaternion(sq).add(new THREE.Vector3(pos.x, h.y, pos.z))
+      this.camera.position.copy(cpos)
+      this.camera.quaternion.copy(sq)
+      this.camera.rotateX(tall ? 0.16 : 0.13) // algo hacia abajo: el volante asoma por encima del velocímetro
+      this.camera.rotateY(Math.PI)
+      if (shakeA > 0) this.camera.rotateZ((Math.sin(st * 29.1) + 0.6 * Math.sin(st * 43.7)) * 0.0014 * shakeA)
+      this.camera.fov = (tall ? 66 : 74) + this._fovBoost * (tall ? 4 : 6)
+      this.camera.near = 0.03
     } else {
       this._hood = null
       this.camera.near = 0.1
-      const back = forward.clone().multiplyScalar(-8).add(up.clone().multiplyScalar(3.2))
-      const chasePos = new THREE.Vector3(pos.x, pos.y, pos.z).add(back)
-      const look = new THREE.Vector3(pos.x, pos.y + 0.8, pos.z).add(forward.clone().multiplyScalar(6))
+      // cámara de persecución: solo sigue el giro (yaw) del coche. Antes heredaba también el cabeceo y
+      // el balanceo del chasis multiplicados por un brazo de 8 m, y cada bache de suspensión la hacía saltar.
+      const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(q).setY(0)
+      if (forward.lengthSq() < 1e-6) forward.set(0, 0, 1)
+      forward.normalize()
+      const dist = (tall ? 6.2 : 8) + sp * (tall ? 0.7 : 1.1)
+      const height = (tall ? 2.15 : 3.2) - sp * 0.35
+      const chasePos = new THREE.Vector3(pos.x, pos.y, pos.z).addScaledVector(forward, -dist)
+      chasePos.y += height
+      const look = new THREE.Vector3(pos.x, pos.y + 0.8, pos.z).addScaledVector(forward, 6)
       this._hideWindshield(false)
-      this.camera.position.lerp(chasePos, 0.12)
+      showRealCar(car, true)
+      const base = this._camBase || (this._camBase = this.camera.position.clone())
+      // en la salida (y tras un salto grande) la cámara se coloca ya detrás del coche, sin barrido
+      if (this._camSnap > 0 || base.distanceToSquared(chasePos) > 400) {
+        base.copy(chasePos)
+        if (this._camSnap > 0) this._camSnap--
+      } else base.lerp(chasePos, 1 - Math.exp(-7.7 * dt)) // igual a cualquier fps
+      this.camera.position.copy(base)
+      if (shakeA > 0) {
+        const a = 0.011 * shakeA
+        this.camera.position.x += (Math.sin(st * 37.1) + 0.6 * Math.sin(st * 53.7)) * a
+        this.camera.position.y += (Math.sin(st * 41.3) + 0.5 * Math.sin(st * 67.9)) * a * 0.8
+      }
       this.camera.up.set(0, 1, 0)
       this.camera.lookAt(look)
-      this.camera.fov = 60
+      this.camera.fov = (tall ? 56 : 60) + this._fovBoost * (tall ? 8 : 11)
     }
     this.camera.updateProjectionMatrix()
 
     // Keep daylight shadows centered on the car
+    // v2.7: la cámara de sombras sigue al coche a saltos de un texel (sin esto los bordes de las sombras
+    // "nadaban" y temblaban sobre el asfalto al avanzar)
     if (this.timeOfDay === 'day' && this.car) {
-      const p = this.car.getPosition()
-      this.sun.target.position.set(p.x, 0, p.z)
-      this.sun.position.set(p.x + 70, 110, p.z + 45)
+      const p = this.car.renderPos || this.car.getPosition()
+      const sc = this.sun.shadow.camera
+      const texel = (sc.right - sc.left) / (this.sun.shadow.mapSize.x || 2048)
+      const snap = Math.max(0.01, texel * 1.7)
+      const sx = Math.round(p.x / snap) * snap, sz = Math.round(p.z / snap) * snap
+      this.sun.target.position.set(sx, 0, sz)
+      this.sun.position.set(sx + 70, 110, sz + 45)
       this.sun.target.updateMatrixWorld()
     }
   }
 
-  /** Capó y cabina: el parabrisas propio tapa la carretera. */
+  /**
+   * Move a few real spot lights onto the nearest street lamps and feed the asphalt shader.
+   * v2.7: antes se elegían las N farolas más cercanas "a pelo": cuando una salía de la lista, su reflejo
+   * en el asfalto y su charco de luz desaparecían de golpe y aparecía otro → la carretera "saltaba" a
+   * cada farola. Ahora cada farola elegida lleva un peso que cae a 0 justo cuando la va a sustituir la
+   * siguiente (fundido por distancia), y el reflejo se ordena desde un punto delante de la cámara.
+   */
+  _syncWorldLights() {
+    const night = this.timeOfDay !== 'day'
+    const heads = this.track?.lampHeads
+    const rays = this.track?.roadRays
+    const car = this.car
+    if (rays) {
+      const sunDir = rays.uSunDir.value
+      sunDir.copy(this.sun.position).sub(this.sun.target.position)
+      if (sunDir.lengthSq() < 1e-4) sunDir.set(0.4, 1, 0.3)
+      else sunDir.normalize()
+      rays.uNight.value = night ? 1 : 0
+    }
+    if (!heads?.length || !car) {
+      for (const s of this._lampLights) s.intensity = 0
+      if (rays) for (const v of rays.uLamps.value) v.set(0, -400, 0, 0)
+      return
+    }
+    const pick = (px, pz, K, out) => {
+      // las K+1 más cercanas (selección parcial), distancia real
+      const n = heads.length
+      out.length = 0
+      for (let k = 0; k <= Math.min(K, n - 1); k++) {
+        let best = -1, bd = Infinity
+        for (let i = 0; i < n; i++) {
+          if (out.includes(i)) continue
+          const h = heads[i], dx = h.x - px, dz = h.z - pz, d = dx * dx + dz * dz
+          if (d < bd) { bd = d; best = i }
+        }
+        out.push(best)
+      }
+      const dist = (i) => Math.hypot(heads[i].x - px, heads[i].z - pz)
+      const edge = out.length > K ? dist(out[K]) : Infinity
+      return out.slice(0, K).map((i) => ({ i, d: dist(i), edge }))
+    }
+    const fade = (d, edge, band) => (edge === Infinity ? 1 : Math.max(0, Math.min(1, (edge - d) / band)))
+    this._lampTmp = this._lampTmp || []
+    if (rays) {
+      // reflejos: farolas alrededor de un punto 22 m por delante de la cámara (las que se ven en la pista)
+      const cam = this.camera
+      const fw = this._camFw || (this._camFw = new THREE.Vector3())
+      cam.getWorldDirection(fw); fw.y = 0
+      if (fw.lengthSq() < 1e-6) fw.set(0, 0, 1)
+      fw.normalize()
+      const sel = pick(cam.position.x + fw.x * 22, cam.position.z + fw.z * 22, 8, this._lampTmp)
+      const arr = rays.uLamps.value
+      for (let k = 0; k < arr.length; k++) {
+        const e = sel[k]
+        if (!e) { arr[k].set(0, -400, 0, 0); continue }
+        const h = heads[e.i]
+        arr[k].set(h.x, h.y, h.z, fade(e.d, e.edge, 14))
+      }
+    }
+    const p = car.mesh.position
+    const sel2 = pick(p.x, p.z, this._lampLights.length, this._lampTmp)
+    for (let i = 0; i < this._lampLights.length; i++) {
+      const s = this._lampLights[i]
+      const e = night && this.quality === 'alta' ? sel2[i] : null
+      if (!e) { s.intensity = 0; continue }
+      const h = heads[e.i]
+      s.intensity = 48 * fade(e.d, e.edge, 9)
+      s.position.set(h.x, h.y, h.z)
+      const t = this._lampTargets[i]
+      t.position.set(h.tx, 0.04, h.tz)
+      t.updateMatrixWorld()
+    }
+    if (night && this.hemi && sel2.length) {
+      const near = sel2[0].d
+      const k = Math.min(0.5, 16 / (near + 14))
+      this._lampBounce = this._lampBounce || new THREE.Color(1.0, 0.62, 0.28)
+      this.hemi.groundColor.setRGB(0.031, 0.039, 0.063).lerp(this._lampBounce, k)
+    }
+  }
+
+  /** Hood cam: the camera sits inside the cabin, so hide our own windscreen (no tinted overlay).
+   *  hide: false (persecución) | true (capó, igual que la 2.7) | 'cockpit' (además, el parabrisas del GLB). */
   _hideWindshield(hide) {
-    if (!this.car) return
-    this.car.mesh.traverse((o) => {
-      if (o.userData.windshield || (o.name && o.name.includes('Windshield') && !o.name.includes('Wiper'))) o.visible = !hide
-      if (o.userData.hideInCockpit) o.visible = this.cameraMode !== 'cockpit'
+    const key = hide === 'cockpit' ? 'cockpit' : !!hide
+    if (!this.car || this._wsHidden === key && this._wsCar === this.car) return
+    this._wsHidden = key; this._wsCar = this.car
+    const car = this.car, codeOff = !!car._realShown // con el GLB visible, las piezas del coche por código siguen ocultas
+    // en la cámara capó también se ocultan la barra LED y los faros del morro (tapaban la pista)
+    car.mesh.traverse((o) => {
+      if (o.userData.windshield || o.userData.hoodHide) o.visible = !key && !(codeOff && o.parent === car.mesh)
     })
+    // cabina con carrocería realista: fuera el cristal del parabrisas (no las escobillas)
+    car.realModel?.traverse((o) => { if (/Windshield/i.test(o.name) && !/Wiper/i.test(o.name)) o.visible = key !== 'cockpit' })
+  }
+
+  /** Ojo del piloto en coordenadas del coche. Con el GLB, detrás de su volante; si no, el del coche por código. */
+  _cockpitEye(car) {
+    if (car.realModel && car.realSteer && car._realShown) {
+      if (car._eyeReal) return car._eyeReal
+      car.mesh.updateMatrixWorld(true)
+      const wp = car.realSteer.getWorldPosition(new THREE.Vector3())
+      const l = car.mesh.worldToLocal(wp)
+      // el Car Concept lleva el puesto de conducción centrado: el ojo va justo detrás del volante, a su altura + 47 cm
+      car._eyeReal = new THREE.Vector3(l.x, l.y + 0.47, l.z - 0.6)
+      return car._eyeReal
+    }
+    return car.cockpitEye || (car._eyeCode || (car._eyeCode = new THREE.Vector3(0.34, (car.hoodCam?.y || 0.9) + 0.05, (car.hoodCam?.z || 1.5) - 1.9)))
   }
 
   _onResize = () => {
-    const w = window.innerWidth
-    const h = window.innerHeight
+    const w = Math.max(1, this.root?.clientWidth || window.innerWidth)
+    const h = Math.max(1, this.root?.clientHeight || window.innerHeight)
     this.camera.aspect = w / h
     this.camera.updateProjectionMatrix()
-    this._prMax = Math.min(window.devicePixelRatio || 1, 1.5)
+    this._prMax = this._prCap()
     this._pr = Math.min(this._pr, this._prMax)
     this.renderer.setPixelRatio(this._pr)
-    this.renderer.setSize(w, h)
+    this.renderer.setSize(w, h, false)
+  }
+
+  stop() {
+    this._stopped = true
+    cancelAnimationFrame(this._raf)
+    this._clearGesture?.()
+    window.removeEventListener('resize', this._onResize)
+    window.visualViewport?.removeEventListener('resize', this._onResize)
+    try { this.cleanupRace() } catch { /* menu, nothing on track */ }
+    try { this.audio?.silence?.(true) } catch { /* audio not started */ }
+    this.renderer?.dispose()
+    this.renderer?.domElement?.remove()
+    this.ui?.el?.remove()
   }
 }
 

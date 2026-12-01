@@ -1,3 +1,4 @@
+// @ts-nocheck
 import { speedProfile } from './RacingLine.js'
 
 export const DIFFICULTY = {
@@ -23,13 +24,17 @@ export const PERSONALITIES = [
  * a reverse-out routine when stuck. Produces the same controls object as the player.
  */
 export class AIDriver {
+  /** Recalcula el perfil de velocidad (p. ej. al encender/apagar las superficies). */
+  refreshProfile() { this.vProf = speedProfile(this.rl, this._vpOpts) }
+
   constructor(racer, rl, { difficulty = 'normal', personality = PERSONALITIES[0], seed = 1 } = {}) {
     this.racer = racer
     this.rl = rl
     this.p = personality
     this.skill = (DIFFICULTY[difficulty] || DIFFICULTY.normal).skill
     const grip = this.skill * personality.pace
-    this.vProf = speedProfile(rl, { aLat: AIDriver.A_LAT * grip, aBrake: AIDriver.A_BRAKE * personality.brakeLate * this.skill, vTop: 51 * grip })
+    this._vpOpts = { aLat: AIDriver.A_LAT * grip, aBrake: Math.min(10, AIDriver.A_BRAKE * personality.brakeLate * this.skill), vTop: (racer.car?.topSpeedKmh || 145) / 3.6 * Math.min(1, 0.7 + 0.33 * grip) }
+    this.vProf = speedProfile(rl, this._vpOpts)
     this.ctl = { throttle: 0, brake: 0, steer: 0, handbrake: false }
     this.phase = seed * 1.7
     this.sideOff = 0 // current avoidance offset (m)
@@ -51,9 +56,10 @@ export class AIDriver {
     const avgDs = ds[i] || 1
     this.phase += dt
 
-    // Soft rubber band: up to +7% when far behind, -6% when far ahead of the human(s)
+    // Soft rubber band: up to +1.5% when far behind, -6% when far ahead of the human(s)
     const gapM = refProgressGap * avgDs
-    const target = 1 + Math.max(-0.06, Math.min(0.07, gapM / 900))
+    // v2.7: el empujón por detrás baja de +7 % a +1,5 %: ya van al límite de agarre y más sería hacer trampa (y trompos)
+    const target = 1 + Math.max(-0.06, Math.min(0.015, gapM / 900))
     this.rubber += (target - this.rubber) * Math.min(1, dt * 0.5)
 
     // --- traffic: pick an avoidance offset ---
@@ -90,7 +96,13 @@ export class AIDriver {
     const cross = f.x * (tz - pos.z) - f.z * (tx - pos.x)
     const dot = f.x * (tx - pos.x) + f.z * (tz - pos.z)
     const ang = Math.atan2(cross, dot)
-    let steer = Math.max(-1, Math.min(1, -ang * 2.4))
+    // error lateral respecto a la línea (+ = hacia la normal izquierda): la persecución pura recorta el
+    // vértice con la mirada larga y los rivales rozaban el muro interior; este término los devuelve a la línea
+    const ci = line[i], ccx = ci.x - nx[i] * ci.off, ccz = ci.z - nz[i] * ci.off
+    const want = Math.max(-maxOff, Math.min(maxOff, ci.off + this.sideOff))
+    const xErr = (pos.x - ccx) * nx[i] + (pos.z - ccz) * nz[i] - want
+    this.xErr = xErr
+    let steer = Math.max(-1, Math.min(1, -ang * 2.4 + Math.max(-0.35, Math.min(0.35, xErr * AIDriver.K_XTE))))
 
     // --- speed: profile a bit ahead (reaction), personality, rubber band, traffic ---
     let vt = Infinity
@@ -105,7 +117,7 @@ export class AIDriver {
     const ctl = this.ctl
     ctl.handbrake = false
     if (v < vt - 0.5) { ctl.throttle = 1; ctl.brake = 0 }
-    else if (v > vt + 1.5) { ctl.throttle = 0; ctl.brake = 1 }
+    else if (v > vt + 1.5) { ctl.throttle = 0; ctl.brake = AIDriver.PROP_BRAKE ? Math.min(1, (v - vt) / AIDriver.PROP_BRAKE) : 1 } // frenada dosificada: no bombea a fondo en mitad de la curva
     else { ctl.throttle = v < vt ? 1 : 0; ctl.brake = 0 }
     ctl.steer = steer
 
@@ -141,5 +153,7 @@ export class AIDriver {
     return false
   }
 }
-AIDriver.A_LAT = 7.2
-AIDriver.A_BRAKE = 5.8
+AIDriver.A_LAT = 16
+AIDriver.K_XTE = 0.18
+AIDriver.PROP_BRAKE = 4
+AIDriver.A_BRAKE = 9

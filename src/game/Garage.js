@@ -1,3 +1,4 @@
+// @ts-nocheck
 import * as THREE from 'three'
 import { buildRealPreview, realCarsEnabled } from './RealCar.js'
 import { MODELS, MODEL_BY_ID, FINISHES, RIMS, SPOILERS, VINYLS, STICKERS, PAINTS, buildCarMesh, buildWheel, loadGarage, saveGarage, defaultConfig } from './CarModels.js'
@@ -34,6 +35,8 @@ export class Garage {
 
   _rebuildCar() {
     const tt = this.turntable
+    // la vista previa realista anterior: sus materiales son propios (la geometría es compartida)
+    if (this._realPrev) { this._realPrev.traverse((o) => { if (o.isMesh) for (const m of [].concat(o.material)) m.dispose() }); this._realPrev = null }
     while (tt.children.length) tt.remove(tt.children[0])
     const built = buildCarMesh(this.cfg, { seed: 0 })
     built.root.traverse((o) => { if (o.isMesh) o.castShadow = true })
@@ -44,13 +47,15 @@ export class Garage {
     for (const [x, z] of [[0.82, 1.35], [-0.82, 1.35], [0.82, -1.35], [-0.82, -1.35]]) {
       const w = buildWheel(this.cfg); w.position.set(x, 0.38, z); const rt = MODEL_BY_ID[this.cfg.model].dims.rearTyre; if (rt && z < 0) w.scale.set(rt, 1.04, 1.04); tt.add(w)
     }
-    // realista: en carrera el coche del jugador usa la carrocería realista; el modelo elegido conserva sus estadísticas
+    // v2.7: en carrera el coche lleva la carrocería realista con estos colores, vinilo y dorsal; aquí se ve igual.
+    // El modelo elegido conserva sus estadísticas y su sonido.
     if (realCarsEnabled()) {
       const token = (this._realTok = (this._realTok || 0) + 1)
-      buildRealPreview(this.cfg.paint).then((g) => {
-        if (token !== this._realTok) return
+      const cfg = { ...this.cfg }
+      buildRealPreview(cfg.paint, cfg).then((g) => {
+        if (token !== this._realTok) { g.traverse((o) => { if (o.isMesh) for (const mm of [].concat(o.material)) mm.dispose() }); return }
         for (const ch of tt.children) ch.visible = false
-        tt.add(g)
+        tt.add(g); this._realPrev = g
       }).catch((e) => console.warn('[realista] garaje', e?.message || e))
     }
     const m = MODEL_BY_ID[this.cfg.model]

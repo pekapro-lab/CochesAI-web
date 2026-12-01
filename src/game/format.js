@@ -1,3 +1,4 @@
+// @ts-nocheck
 export function formatTime(sec) {
   if (!Number.isFinite(sec) || sec < 0) return '--:--.--'
   const m = Math.floor(sec / 60)

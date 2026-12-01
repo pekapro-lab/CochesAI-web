@@ -1,15 +1,15 @@
-# CochesAI · Carreras con cuestas
+# CochesAI · Carreras 3D
 
-Juego de carreras 3D para el navegador. Los cuatro circuitos tienen desnivel de verdad: se sube y se baja, y el coche pisa la cuesta. Se juega en el ordenador y en el móvil, solo contra la IA o con amigos por código de sala.
+Juego de carreras 3D para el navegador, con coches de carrocería realista, vista de capó y de cabina. Se juega en el ordenador y en el móvil, solo contra la IA o con amigos por código de sala.
 
 ▶️ **Jugar:** https://cochesai.grok.me/ · copia en Pages: https://pekapro-lab.github.io/CochesAI-web/
 
-**2.5** — Circuito Norte (cuesta de 7 m), Bosque Rojo (repechos), Costa Dorada (duna) y Sierra Alta (puerto de 15 m).
+**2.7** — Carrocería realista con vinilos, alerones y llantas a elegir en el garaje; conducción nueva (física a paso fijo, agarre por rueda); superficies (seco, mojado y grava, tecla G o botón S) y goma que se calienta y se gasta; vista de cabina con volante que gira; rivales más competitivos; calidad Alta/Media/Baja. Los circuitos de la 2.7 son llanos (las cuestas de la 2.5 no están en esta versión).
 
 ## Cómo se juega
 - **Carrera rápida:** elige circuito, número de rivales (0–5) y dificultad (Fácil, Normal o Difícil).
 - **Con amigos:** uno pulsa **Crear sala** y comparte el código de 5 letras. Los demás lo escriben y pulsan **Unirse**. El anfitrión elige el circuito y pulsa **Empezar carrera**. Los huecos libres, hasta 6 coches, se rellenan con rivales de IA.
-- **Teclado:** WASD o flechas · Espacio freno de mano · C cámara · R recolocar · P/Esc pausa.
+- **Teclado:** WASD o flechas · Espacio freno de mano · C cámara (persecución, capó, cabina) · G superficies · R recolocar · P/Esc pausa.
 - **Móvil:** joystick para girar, ▲ acelerar, ▼ frenar o marcha atrás, freno de mano.
 
 ## Rivales con IA propia (sin Gemini ni otras APIs de pago)

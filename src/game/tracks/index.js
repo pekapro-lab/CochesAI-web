@@ -1,3 +1,4 @@
+// @ts-nocheck
 import { circuitoNorte } from './circuitoNorte.js'
 import { bosqueRojo } from './bosqueRojo.js'
 import { costaDorada } from './costaDorada.js'

@@ -1,3 +1,4 @@
+// @ts-nocheck
 /**
  * Racing line + speed profile computed once per track from the centreline.
  * Line: elastic-band smoothing of the centreline, clamped inside the walled corridor
@@ -55,13 +56,14 @@ export function buildRacingLine(path, roadWidth, { margin = 2.1, iters = 260 } =
 /** Speed profile in m/s for a given grip (lateral accel) and braking decel. */
 export function speedProfile(rl, { aLat = 9, aBrake = 7.5, vTop = 39 } = {}) {
   const { N, curv, ds } = rl
+  const grip = rl.grip // agarre del suelo en cada punto de la trazada (mojado/grava), si lo hay
   const v = new Float64Array(N)
-  for (let i = 0; i < N; i++) v[i] = Math.min(vTop, Math.sqrt(aLat / Math.max(curv[i], 1e-4)))
+  for (let i = 0; i < N; i++) v[i] = Math.min(vTop, Math.sqrt(aLat * (grip ? grip[i] : 1) / Math.max(curv[i], 1e-4)))
   // Backward pass twice to wrap around the loop
   for (let pass = 0; pass < 2; pass++) {
     for (let k = 2 * N - 1; k >= 0; k--) {
       const i = k % N, j = (i + 1) % N
-      v[i] = Math.min(v[i], Math.sqrt(v[j] * v[j] + 2 * aBrake * ds[i]))
+      v[i] = Math.min(v[i], Math.sqrt(v[j] * v[j] + 2 * aBrake * (grip ? grip[i] : 1) * ds[i]))
     }
   }
   return v

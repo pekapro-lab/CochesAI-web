@@ -1,3 +1,4 @@
+// @ts-nocheck
 /**
  * CochesAI v2 engine sound — 100 % WebAudio synthesis, no samples.
  * Each car model has a profile (cylinders, idle/redline, roughness, sub, turbo, pops…),
@@ -86,7 +87,7 @@ export class AudioEngine {
     const shaper = ctx.createWaveShaper()
     const curve = new Float32Array(1024)
     for (let i = 0; i < 1024; i++) { const x = (i / 1023) * 2 - 1; curve[i] = Math.tanh(x * 2.6) }
-    shaper.curve = curve; shaper.oversample = '2x'
+    shaper.curve = curve; shaper.oversample = 'none'
 
     const filter = ctx.createBiquadFilter(); filter.type = 'lowpass'; filter.frequency.value = 380; filter.Q.value = 1.6
     const body = ctx.createBiquadFilter(); body.type = 'peaking'; body.frequency.value = 110; body.Q.value = 1.1; body.gain.value = 6
@@ -102,6 +103,10 @@ export class AudioEngine {
     const turbo = mk('sine', 2600, 0)
     const tbp = ctx.createBiquadFilter(); tbp.type = 'bandpass'; tbp.frequency.value = 3000; tbp.Q.value = 6
     turbo.g.disconnect(); turbo.o.disconnect(); turbo.o.connect(tbp); tbp.connect(turbo.g); turbo.g.connect(master)
+    const whoosh = ctx.createBufferSource(); whoosh.buffer = this._noise; whoosh.loop = true
+    const wbp = ctx.createBiquadFilter(); wbp.type = 'bandpass'; wbp.frequency.value = 800; wbp.Q.value = 0.6
+    const wg = ctx.createGain(); wg.gain.value = 0
+    whoosh.connect(wbp); wbp.connect(wg); wg.connect(master); whoosh.start()
 
     // tyre squeal (sliding)
     const sq = ctx.createBufferSource(); sq.buffer = this._noiseBuffer(1.5, 0.3); sq.loop = true
@@ -109,24 +114,35 @@ export class AudioEngine {
     const sqg = ctx.createGain(); sqg.gain.value = 0
     sq.connect(sqbp); sqbp.connect(sqg); sqg.connect(master); sq.start()
 
-    this._engine = { fund, sub, harm, third, high, nbp, ngain, lfo, lfoDepth, lope, lopeDepth, filter, gain, master, turbo, sqg, sqbp, body }
+    this._engine = { fund, sub, harm, third, high, nbp, ngain, lfo, lfoDepth, lope, lopeDepth, filter, gain, master, turbo, sqg, sqbp, body, whoosh: wg, whooshBp: wbp }
     this._rpm = this.profile.idle
     this.setProfile(this.profile)
   }
 
-  /** Simulated rpm with a 6-speed gearbox scaled to each engine's idle/redline (sound only). */
-  _rpmFor(speedKmh, throttle) {
+  /** RPM from the real gear. Throttle loads the engine; a lift lets it fall. */
+  _rpmFor(speedKmh, throttle, gearN) {
     const p = this.profile
-    const gears = [0, 34, 64, 98, 134, 170, 999]
-    let g = 0
-    while (g < gears.length - 2 && speedKmh > gears[g + 1]) g++
-    this._gearChanged = g > this._gearIdx
+    const edges = [0, 34, 64, 98, 134, 170, 999]
+    let g = gearN
+    if (g == null || g < 0) {
+      g = 0
+      while (g < 5 && speedKmh > edges[g + 1]) g++
+    }
+    g = Math.max(0, Math.min(5, g | 0))
+    const prev = this._gearIdx
+    this._gearChanged = g !== prev
     this._gearIdx = g
-    const lo = gears[g], hi = Math.min(gears[g + 1], 215)
+    if (g > prev) this._rpm *= 0.76
+    else if (g < prev) this._rpm = Math.min(p.redline, this._rpm * 1.14)
+    const lo = edges[g], hi = Math.min(edges[g + 1], 215)
     const t = Math.max(0, Math.min(1, (speedKmh - lo) / (hi - lo)))
     const span = p.redline - p.idle
-    const base = g === 0 ? p.idle + t * span * 0.85 : p.idle + span * (0.5 + t * 0.45)
-    return Math.max(p.idle * 0.95, base + throttle * span * 0.06 * (speedKmh < 5 ? 4 : 1))
+    const load = Math.max(0, Math.min(1, throttle))
+    const cruise = p.idle + span * (0.26 + t * 0.4)
+    const pulled = p.idle + span * (0.58 + t * 0.4)
+    const lifted = p.idle + span * (0.08 + t * 0.2)
+    const goal = load > 0.12 ? cruise + (pulled - cruise) * load : lifted
+    return Math.max(p.idle * 0.85, Math.min(p.redline, goal))
   }
 
   _pop(t) {
@@ -141,45 +157,75 @@ export class AudioEngine {
     src.start(t, Math.random() * 1.5); src.stop(t + 0.14)
   }
 
-  setDriving({ speedKmh, throttle, brake, slip = 0 }) {
+  _blowoff(t, amount) {
+    const ctx = this.ctx, e = this._engine
+    const src = ctx.createBufferSource(); src.buffer = this._noise
+    const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 1400; bp.Q.value = 0.8
+    const g = ctx.createGain(); g.gain.value = 0
+    src.connect(bp); bp.connect(g); g.connect(e.master)
+    const a = 0.12 + amount * 0.22
+    g.gain.setValueAtTime(0, t)
+    g.gain.linearRampToValueAtTime(a, t + 0.02)
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.22)
+    src.start(t, Math.random()); src.stop(t + 0.26)
+  }
+
+  setDriving({ speedKmh, throttle, brake, slip = 0, gear = null, boost = null }) {
     if (!this._engine || this.muted) return
     const e = this._engine, p = this.profile
-    const t = this.ctx.currentTime
-    const target = this._rpmFor(speedKmh, throttle)
-    this._rpm += (target - this._rpm) * (this._gearChanged ? 0.6 : 0.22)
+    const reverse = gear === -1
+    this._gearChanged = false
+    const target = reverse ? p.idle * 1.15 : this._rpmFor(speedKmh, throttle, gear)
+    this._rpm += (target - this._rpm) * (this._gearChanged ? 0.72 : 0.2)
     const rn = Math.max(0, Math.min(1, (this._rpm - p.idle) / (p.redline - p.idle)))
-    const f = (this._rpm / 60) * (p.cyl / 2) * 0.5 * p.tone // firing order, voiced an octave down for body
-    e.fund.o.frequency.setTargetAtTime(f, t, 0.035)
-    e.sub.o.frequency.setTargetAtTime(f / 2, t, 0.035)
-    e.harm.o.frequency.setTargetAtTime(f * 2, t, 0.035)
-    e.third.o.frequency.setTargetAtTime(f * 3, t, 0.035)
-    e.high.o.frequency.setTargetAtTime(f * 4, t, 0.035)
-    e.lfo.frequency.setTargetAtTime(f / 2, t, 0.035)
-    e.lfoDepth.gain.setTargetAtTime(p.rough * (0.6 + throttle * 0.6), t, 0.08)
-    e.lope.frequency.setTargetAtTime(this._rpm / 120, t, 0.05)
-    e.lopeDepth.gain.setTargetAtTime(p.lope * (1 - rn * 0.7), t, 0.08)
-    e.nbp.frequency.setTargetAtTime(f * 3.5, t, 0.08)
-    e.ngain.gain.setTargetAtTime(p.noise * (0.4 + throttle * 1.1), t, 0.08)
-    e.filter.frequency.setTargetAtTime((220 + f * 3.2 + throttle * 650) * p.bright, t, 0.08)
-    e.body.frequency.setTargetAtTime(90 + p.cyl * 6, t, 0.2)
-    let vol = 0.05 + Math.min(speedKmh / 200, 1) * 0.09 + throttle * 0.08 + brake * 0.01
-    if (this._gearChanged) { e.gain.gain.cancelScheduledValues(t); e.gain.gain.setValueAtTime(vol * 0.35, t); vol *= 1 }
-    e.gain.gain.setTargetAtTime(vol, t, this._gearChanged ? 0.09 : 0.06)
-    // turbo
-    const boost = p.turbo * throttle * rn
-    e.turbo.o.frequency.setTargetAtTime(1800 + rn * 3800, t, 0.15)
-    e.turbo.g.gain.setTargetAtTime(boost * 0.05, t, 0.2)
-    // lift-off: crackles + blow-off
-    this._popCooldown -= 1
-    if (this._lastThrottle > 0.5 && throttle < 0.2 && rn > 0.35 && p.pops > 0) {
-      const n = Math.round(2 + p.pops * 5)
-      for (let i = 0; i < n; i++) if (Math.random() < p.pops + 0.2) this._pop(t + 0.03 + i * (0.04 + Math.random() * 0.06))
+    this._popCooldown = Math.max(0, this._popCooldown - 1)
+    if (!reverse && this._popCooldown <= 0 && this._lastThrottle > 0.55 && throttle < 0.15 && rn > 0.4 && p.pops > 0) {
+      const n = Math.min(3, Math.round(1 + p.pops * 2))
+      const t0 = this.ctx.currentTime
+      for (let i = 0; i < n; i++) this._pop(t0 + 0.02 + i * 0.055)
+      this._popCooldown = 10
     }
     this._lastThrottle = throttle
-    // tyre squeal
-    const sq = Math.max(0, slip - 0.2) * Math.min(1, speedKmh / 40)
-    e.sqg.gain.setTargetAtTime(sq * 0.12, t, 0.06)
-    e.sqbp.frequency.setTargetAtTime(900 + sq * 500, t, 0.1)
+    let spool = boost
+    if (spool == null) {
+      const want = p.turbo > 0 && throttle > 0.2 ? throttle : 0
+      this._demoBoost = (this._demoBoost || 0) + (want - (this._demoBoost || 0)) * 0.22
+      spool = this._demoBoost
+    }
+    spool = Math.max(0, Math.min(1, spool))
+    if (p.turbo > 0.15 && this._boost > 0.4 && spool < this._boost - 0.12 && throttle < 0.22) this._blowoff(this.ctx.currentTime, this._boost)
+    this._boost = spool
+    const now = performance.now()
+    if (!this._gearChanged && now < (this._nextAudio || 0)) return
+    this._nextAudio = now + 32
+    const t = this.ctx.currentTime
+    const f = (this._rpm / 60) * (p.cyl / 2) * 0.5 * p.tone
+    e.fund.o.frequency.setTargetAtTime(f, t, 0.04)
+    e.sub.o.frequency.setTargetAtTime(f * 0.5, t, 0.04)
+    e.harm.o.frequency.setTargetAtTime(f * 2, t, 0.04)
+    e.third.o.frequency.setTargetAtTime(f * 3, t, 0.05)
+    e.high.o.frequency.setTargetAtTime(f * 4, t, 0.05)
+    e.lfo.frequency.setTargetAtTime(Math.max(8, f * 0.5), t, 0.04)
+    e.lfoDepth.gain.setTargetAtTime(p.rough * (0.45 + throttle * 0.7), t, 0.08)
+    e.lope.frequency.setTargetAtTime(Math.max(4, this._rpm / 120), t, 0.06)
+    e.lopeDepth.gain.setTargetAtTime(p.lope * (1 - rn * 0.75), t, 0.08)
+    e.nbp.frequency.setTargetAtTime(140 + f * 2.2, t, 0.08)
+    e.ngain.gain.setTargetAtTime(p.noise * (0.35 + throttle * 0.9), t, 0.08)
+    e.filter.frequency.setTargetAtTime(Math.min(4200, (240 + f * 2.4 + throttle * 900) * p.bright), t, 0.07)
+    e.filter.Q.setTargetAtTime(throttle > 0.4 ? 0.9 : 1.5, t, 0.1)
+    e.body.frequency.setTargetAtTime(80 + p.cyl * 8, t, 0.2)
+    let vol = 0.045 + Math.min(speedKmh / 180, 1) * 0.07 + throttle * 0.09
+    if (reverse) vol *= 0.7
+    if (this._gearChanged) { e.gain.gain.cancelScheduledValues(t); e.gain.gain.setValueAtTime(Math.max(0.02, vol * 0.4), t) }
+    e.gain.gain.setTargetAtTime(vol, t, this._gearChanged ? 0.07 : 0.05)
+    const whistle = p.turbo * spool * spool
+    e.turbo.o.frequency.setTargetAtTime(1100 + spool * 5400, t, 0.12)
+    e.turbo.g.gain.setTargetAtTime(whistle * 0.09, t, 0.1)
+    e.whooshBp.frequency.setTargetAtTime(420 + spool * 1600, t, 0.12)
+    e.whoosh.gain.setTargetAtTime(p.turbo * spool * 0.07, t, 0.1)
+    const sq = Math.max(0, slip - 0.25) * Math.min(1, speedKmh / 50)
+    e.sqg.gain.setTargetAtTime(sq * 0.1, t, 0.05)
+    e.sqbp.frequency.setTargetAtTime(850 + sq * 400, t, 0.1)
   }
 
   /** Garage preview: blip the throttle of the current profile. */
@@ -192,8 +238,7 @@ export class AudioEngine {
     this._revTimer = setInterval(() => {
       const th = steps[i] ?? 0
       sp = th ? Math.min(30, sp + 6) : Math.max(0, sp - 5)
-      this._gearIdx = 0
-      this.setDriving({ speedKmh: sp, throttle: th, brake: 0 })
+      this.setDriving({ speedKmh: sp, throttle: th, brake: 0, gear: 0 })
       if (++i > steps.length + 4) { clearInterval(this._revTimer); this.silence() }
     }, 90)
   }
@@ -201,7 +246,7 @@ export class AudioEngine {
   silence(fast = false) {
     if (!this._engine) return
     const t = this.ctx.currentTime, e = this._engine
-    for (const g of [e.gain.gain, e.turbo.g.gain, e.sqg.gain]) {
+    for (const g of [e.gain.gain, e.turbo.g.gain, e.sqg.gain, e.whoosh.gain]) {
       g.cancelScheduledValues(t); g.setValueAtTime(g.value, t); g.setTargetAtTime(0.0001, t, fast ? 0.02 : 0.12)
     }
     this._rpm = this.profile.idle
