@@ -100,7 +100,10 @@ const audio = await page.evaluate(async () => {
     g.startTrack('norte')
     g._countStartedAt -= 3800 // skip countdown
     g.input.getControls = () => ({ throttle: 1, brake: 0, steer: 0, handbrake: false })
-    await wait(1500)
+    // 2.7: montar el circuito (carrocería realista, superficies) tarda más con GL por software;
+    // se espera a que la carrera haya arrancado de verdad antes de medir el motor
+    for (let t = 0; t < 80 && g.state !== 'racing'; t++) await wait(100)
+    await wait(1200)
     return g.audio.engineLevel()
   }
   const racing1 = await drive()
