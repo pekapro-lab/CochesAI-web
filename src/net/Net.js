@@ -1,3 +1,4 @@
+// @ts-nocheck
 import { Peer } from 'peerjs'
 
 const PREFIX = 'cochesai-v1-'

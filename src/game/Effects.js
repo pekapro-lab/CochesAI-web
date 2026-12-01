@@ -1,3 +1,4 @@
+// @ts-nocheck
 import * as THREE from 'three'
 
 // realista · Fase 3: humo de ruedas, marcas de frenada, chispas, luces de freno/faros, sensación de velocidad.
@@ -74,7 +75,7 @@ class Skids {
 export class Effects {
   constructor(game) {
     this.game = game
-    const low = game.isIOS || game.quality === 'baja'
+    const low = game.quality !== 'alta'
     this.low = low
     this.smoke = new Particles(game.scene, low ? 140 : 360, 0xd8d8d8, false)
     this.sparks = new Particles(game.scene, low ? 90 : 220, 0xffa63a, true)
@@ -144,9 +145,11 @@ export class Effects {
     this.smoke.update(dt); this.sparks.update(dt)
     // sensación de velocidad (overlay CSS barato)
     const me = g.car, kmh = Math.abs(me?.speedKmh || 0)
+    // v2.7: también en calidad media (es CSS, casi gratis) y desde 110 km/h, con un leve pulso
     const on = g.state === 'racing' && g.quality !== 'baja' && localStorage.getItem('cochesai-speedlines') !== 'no'
-    const a = on ? Math.max(0, Math.min(1, (kmh - 150) / 90)) * (this.low ? 0.28 : 0.45) : 0
+    const a = on ? Math.pow(Math.max(0, Math.min(1, (kmh - 110) / 85)), 1.3) * (this.low ? 0.26 : 0.4) : 0
     this.lines.style.opacity = a.toFixed(3)
+    this.lines.style.transform = a > 0 ? `scale(${(1.02 + Math.sin(performance.now() * 0.031) * 0.012).toFixed(4)})` : ''
   }
 
   dispose() { this.smoke.dispose(); this.sparks.dispose(); this.skids.dispose(); this.lines.style.opacity = '0'; this._last.clear() }

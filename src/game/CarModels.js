@@ -46,11 +46,11 @@ export const MODELS = [
 export const MODEL_BY_ID = Object.fromEntries(MODELS.map((m) => [m.id, m]))
 
 export const FINISHES = [
-  { id: 'metal', name: 'Metalizado', metalness: 0.75, roughness: 0.32, clearcoat: 1, ccr: 0.06, flake: true },
-  { id: 'perla', name: 'Perlado', metalness: 0.45, roughness: 0.25, clearcoat: 1, ccr: 0.04, flake: true, sheen: true },
-  { id: 'brillo', name: 'Brillo', metalness: 0.05, roughness: 0.38, clearcoat: 1, ccr: 0.03 },
-  { id: 'mate', name: 'Mate', metalness: 0.1, roughness: 0.78, clearcoat: 0, ccr: 0.6 },
-  { id: 'cromo', name: 'Espejo', metalness: 1, roughness: 0.08, clearcoat: 1, ccr: 0.02 },
+  { id: 'metal', name: 'Metalizado', metalness: 0.28, roughness: 0.46, clearcoat: 1, ccr: 0.08, flake: true },
+  { id: 'perla', name: 'Perlado', metalness: 0.06, roughness: 0.4, clearcoat: 1, ccr: 0.05, flake: true, sheen: true },
+  { id: 'brillo', name: 'Brillo', metalness: 0.0, roughness: 0.48, clearcoat: 1, ccr: 0.04 },
+  { id: 'mate', name: 'Mate', metalness: 0.0, roughness: 0.88, clearcoat: 0, ccr: 0.6 },
+  { id: 'cromo', name: 'Espejo', metalness: 1, roughness: 0.14, clearcoat: 0.2, ccr: 0.05 },
 ]
 export const RIMS = [
   { id: 'radios', name: '5 radios' }, { id: 'malla', name: 'Malla' }, { id: 'disco', name: 'Disco' }, { id: 'estrella', name: 'Estrella' }, { id: 'turbina', name: 'Turbina' },
@@ -204,7 +204,7 @@ function drawSticker(g, id, cx, cy, s, col) {
 }
 
 /** Door panel: race number roundel + invented sponsor + sticker. */
-function doorTexture(cfg, seed) {
+export function doorTexture(cfg, seed) {
   const key = `door|${cfg.number}|${cfg.sticker}|${cfg.vinylColor}|${seed}`
   return cached(key, () => {
     const W = 512, H = 192, c = makeCanvas(W, H), g = c.getContext('2d')
@@ -225,7 +225,7 @@ function doorTexture(cfg, seed) {
     return tex(c)
   })
 }
-function hoodTexture(cfg, seed) {
+export function hoodTexture(cfg, seed) {
   const key = `hood|${cfg.sticker}|${cfg.number}|${seed}`
   return cached(key, () => {
     const W = 256, H = 256, c = makeCanvas(W, H), g = c.getContext('2d')
@@ -319,22 +319,42 @@ function taperTop(geo, k) {
   geo.computeVertexNormals()
 }
 
-/** Tyre + rim group (visual only). */
+/** Tyre + rim group (visual only). Geometry is shared; only the rim material changes. */
+const _wheelGeo = {}
+const _wheelWall = new THREE.MeshStandardMaterial({ color: 0x151515, roughness: 0.85 })
+function wheelGeos() {
+  if (_wheelGeo.tyre) return _wheelGeo
+  const tyre = new THREE.CylinderGeometry(0.38, 0.38, 0.28, 16, 1, true)
+  tyre.rotateZ(Math.PI / 2)
+  _wheelGeo.tyre = tyre
+  _wheelGeo.side = new THREE.TorusGeometry(0.3, 0.08, 5, 14)
+  _wheelGeo.rim = new THREE.CircleGeometry(0.28, 14)
+  _wheelGeo.head = new THREE.CapsuleGeometry(0.07, 0.3, 3, 8)
+  _wheelGeo.tail = new THREE.CapsuleGeometry(0.06, 0.36, 3, 8)
+  _wheelGeo.tailShort = new THREE.CapsuleGeometry(0.06, 0.26, 3, 6)
+  _wheelGeo.bezel = new THREE.TorusGeometry(0.11, 0.018, 4, 12)
+  _wheelGeo.eye = new THREE.CircleGeometry(0.1, 12)
+  return _wheelGeo
+}
 export function buildWheel(cfg) {
   const g = new THREE.Group()
-  const tyreGeo = new THREE.CylinderGeometry(0.38, 0.38, 0.28, 24, 1, true); tyreGeo.rotateZ(Math.PI / 2)
-  const tyre = new THREE.Mesh(tyreGeo, new THREE.MeshStandardMaterial({ map: treadTex(), roughness: 0.9, metalness: 0, side: THREE.DoubleSide }))
+  const geo = wheelGeos()
+  const tyre = new THREE.Mesh(geo.tyre, new THREE.MeshStandardMaterial({ map: treadTex(), roughness: 0.92, metalness: 0 }))
   tyre.castShadow = true
   g.add(tyre)
-  const wallMat = new THREE.MeshStandardMaterial({ color: 0x151515, roughness: 0.85 })
-  const sideGeo = new THREE.TorusGeometry(0.3, 0.08, 8, 24)
-  for (const sx of [-0.12, 0.12]) { const w = new THREE.Mesh(sideGeo, wallMat); w.rotation.y = Math.PI / 2; w.position.x = sx; g.add(w) }
+  for (const sx of [-0.12, 0.12]) {
+    const w = new THREE.Mesh(geo.side, _wheelWall)
+    w.rotation.y = Math.PI / 2
+    w.position.x = sx
+    g.add(w)
+  }
   const rimMat = new THREE.MeshStandardMaterial({ map: rimTexture(cfg.rims || 'radios', cfg.rimColor || '#c8ccd4'), metalness: 0.9, roughness: 0.22 })
   for (const sx of [-0.141, 0.141]) {
-    const rim = new THREE.Mesh(new THREE.CircleGeometry(0.29, 24), rimMat)
-    rim.rotation.y = sx > 0 ? Math.PI / 2 : -Math.PI / 2; rim.position.x = sx; g.add(rim)
+    const rim = new THREE.Mesh(geo.rim, rimMat)
+    rim.rotation.y = sx > 0 ? Math.PI / 2 : -Math.PI / 2
+    rim.position.x = sx
+    g.add(rim)
   }
-  // brake caliper (doesn't rotate visually with the wheel, but adds colour)
   return g
 }
 
@@ -346,75 +366,273 @@ function decalMat(map) {
  * Builds the visual car. Returns handles Car.js uses (bodyMat, headlights, scanner…).
  * Physics are independent — the mesh stays within the ~2.1 × 4.6 m envelope.
  */
-export function buildCarMesh(cfg, { seed = 0 } = {}) {
+const HULL = {
+  rayo: {
+    pts: [[1, 0.12], [0.94, 0.36], [0.62, 0.48], [0.24, 0.5], [0.02, 0.9], [-0.26, 0.95], [-0.52, 0.64], [-0.8, 0.46], [-1, 0.4], [-1, 0.12]],
+    nose: 0.68, tail: 0.84, haunch: 0.06, belt: 0.5, cab: 0.74, drop: 0.5, deck: 0.46, rake: 0.05, noArches: true, lower: 0.42,
+    hood: [0.5, 0.48],
+    screen: [[0.24, 0.52], [0.0, 0.9]],
+    rear: [[-0.3, 0.9], [-0.55, 0.6]],
+    side: [[0.16, 0.56], [-0.02, 0.86], [-0.28, 0.84], [-0.46, 0.58]],
+  },
+  neon: {
+    pts: [[1, 0.1], [0.9, 0.18], [0.48, 0.3], [0.16, 0.34], [0.0, 0.74], [-0.1, 0.78], [-0.24, 0.56], [-0.62, 0.36], [-0.9, 0.3], [-1, 0.24], [-1, 0.1]],
+    nose: 0.5, tail: 0.72, haunch: 0.1, belt: 0.36, cab: 0.6, drop: 0.42, deck: 0.34, rake: 0.08, noArches: true, lower: 0.42,
+    hood: [0.55, 0.28],
+    screen: [[0.16, 0.36], [-0.02, 0.74]],
+    rear: [[-0.12, 0.74], [-0.28, 0.5]],
+    side: [[0.08, 0.42], [-0.02, 0.7], [-0.14, 0.68], [-0.22, 0.44]],
+  },
+  brinco: {
+    pts: [[1, 0.14], [0.9, 0.5], [0.58, 0.56], [0.32, 0.6], [0.16, 1.02], [-0.08, 1.1], [-0.42, 1.05], [-0.66, 0.92], [-0.82, 0.56], [-1, 0.48], [-1, 0.14]],
+    nose: 0.86, tail: 0.9, haunch: 0.035, belt: 0.6, cab: 0.84, drop: 0.52, deck: 0.52, rake: 0.04,
+    hood: [0.7, 0.54],
+    screen: [[0.32, 0.62], [0.12, 1.02]],
+    rear: [[-0.48, 1.0], [-0.72, 0.7]],
+    side: [[0.2, 0.66], [0.08, 0.98], [-0.4, 0.96], [-0.6, 0.66]],
+  },
+  roca: {
+    pts: [[1, 0.12], [0.84, 0.34], [0.48, 0.44], [0.18, 0.48], [0.0, 0.88], [-0.2, 0.97], [-0.42, 0.84], [-0.74, 0.52], [-0.9, 0.5], [-1, 0.58], [-1, 0.12]],
+    nose: 0.64, tail: 0.86, haunch: 0.09, belt: 0.5, cab: 0.7, drop: 0.5, deck: 0.54, rake: 0.07,
+    hood: [0.42, 0.45],
+    screen: [[0.18, 0.5], [-0.04, 0.9]],
+    rear: [[-0.24, 0.92], [-0.5, 0.62]],
+    side: [[0.1, 0.56], [-0.06, 0.88], [-0.28, 0.86], [-0.46, 0.58]],
+  },
+}
+
+/**
+ * Vista de cabina (portada de la 2.6 web, a3d5ca2): salpicadero, montantes, retrovisor, volante de tres
+ * radios, relojes y asiento. Ojo del piloto en el asiento izquierdo (+X local = izquierda).
+ * En la 2.7 la posición sale del perfil del casco (seat) en vez de la caja de cabina antigua.
+ */
+/** @param {THREE.Object3D} root @param {any} d @param {{ y: number, z: number, cowlZ: number }} at */
+function addCockpit(root, d, at) {
+  const group = new THREE.Group()
+  group.name = 'cockpit'
+  group.userData.cockpit = true
+  const dashMat = new THREE.MeshStandardMaterial({ color: 0x16120f, roughness: 0.78, metalness: 0.06 })
+  const hide = new THREE.MeshStandardMaterial({ color: 0x2a211c, roughness: 0.62, metalness: 0.12 })
+  const wheelMat = new THREE.MeshStandardMaterial({ color: 0x101010, roughness: 0.42, metalness: 0.35 })
+  const brass = new THREE.MeshStandardMaterial({ color: 0xc6a36a, roughness: 0.28, metalness: 0.82 })
+  const amber = new THREE.MeshStandardMaterial({ color: 0x3a2410, emissive: 0xff9a1f, emissiveIntensity: 0.85 })
+  const red = new THREE.MeshStandardMaterial({ color: 0x2a100c, emissive: 0xff3a2a, emissiveIntensity: 0.7 })
+
+  const eye = new THREE.Vector3(0.34, at.y, at.z)
+  const cowlZ = at.cowlZ
+  const dashW = Math.min(d.cabW * 0.96, d.w * 0.78)
+
+  const dash = new THREE.Mesh(new THREE.BoxGeometry(dashW, 0.1, 0.46), dashMat)
+  dash.position.set(0, eye.y - 0.3, cowlZ - 0.02)
+  group.add(dash)
+  const roll = new THREE.Mesh(new THREE.BoxGeometry(dashW * 0.96, 0.05, 0.1), hide)
+  roll.position.set(0, eye.y - 0.22, cowlZ + 0.12)
+  group.add(roll)
+  const pad = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.035, 0.16), hide)
+  pad.position.set(eye.x, eye.y - 0.24, cowlZ + 0.02)
+  group.add(pad)
+
+  for (const x of [-1, 1]) {
+    const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.62, 0.05), dashMat)
+    pillar.position.set(x * dashW * 0.46, eye.y + 0.02, cowlZ + 0.02)
+    pillar.rotation.x = -0.42
+    group.add(pillar)
+  }
+  const header = new THREE.Mesh(new THREE.BoxGeometry(dashW, 0.05, 0.28), dashMat)
+  header.position.set(0, eye.y + 0.27, cowlZ + 0.02)
+  group.add(header)
+  const mirror = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.07, 0.02), brass)
+  mirror.position.set(0.02, eye.y + 0.16, eye.z + 0.22)
+  group.add(mirror)
+
+  const wheel = new THREE.Group()
+  wheel.add(new THREE.Mesh(new THREE.TorusGeometry(0.155, 0.016, 8, 20), wheelMat))
+  for (let i = 0; i < 3; i++) {
+    const spoke = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.13, 0.012), wheelMat)
+    const a = i * (Math.PI * 2 / 3) + Math.PI // tres radios desde el buje (6, 10 y 2 en punto)
+    spoke.position.set(Math.sin(a) * 0.075, Math.cos(a) * 0.075, 0)
+    spoke.rotation.z = -a
+    wheel.add(spoke)
+  }
+  const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 0.025, 12), brass)
+  hub.rotation.x = Math.PI / 2
+  wheel.add(hub)
+  wheel.position.set(eye.x, eye.y - 0.19, cowlZ - 0.16) // por delante del pad, hacia el piloto
+  group.add(wheel)
+
+  const g1 = new THREE.Mesh(new THREE.CircleGeometry(0.038, 14), amber)
+  const g2 = new THREE.Mesh(new THREE.CircleGeometry(0.03, 14), red)
+  g1.position.set(eye.x + 0.02, eye.y - 0.25, cowlZ + 0.04)
+  g2.position.set(eye.x + 0.12, eye.y - 0.26, cowlZ + 0.02)
+  g1.rotation.y = Math.PI
+  g2.rotation.y = Math.PI
+  group.add(g1, g2)
+
+  const seat = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.34, 0.1), hide)
+  seat.position.set(eye.x, eye.y - 0.28, eye.z - 0.28)
+  group.add(seat)
+
+  // (sin luz puntual de cortesía: en móvil cada luz encarece todos los materiales de la escena)
+
+  root.add(group)
+  return { wheel, eye }
+}
+
+/** Side profile extruded into a hull: pinched nose, wheel arches, narrower cabin. */
+function buildHull(m, d, { bodyMat, trimMat, glassMat, chromeMat, add }) {
+  const spec = HULL[m.id] || HULL.rayo
+  const hl = d.l / 2
+  const pts = spec.pts.map(([z, y]) => new THREE.Vector2(z * hl, y))
+  const sh = new THREE.Shape()
+  sh.moveTo(pts[0].x, pts[0].y)
+  sh.splineThru(pts.slice(1))
+  sh.lineTo(pts[0].x, pts[0].y)
+  const geo = new THREE.ExtrudeGeometry(sh, {
+    depth: d.w, bevelEnabled: true, bevelThickness: 0.035, bevelSize: 0.045,
+    bevelSegments: 1, curveSegments: 4, steps: 1,
+  })
+  geo.translate(0, 0, -d.w / 2)
+  geo.rotateY(-Math.PI / 2)
+  const pos = geo.attributes.position
+  const xs = new Float32Array(pos.count)
+  for (let i = 0; i < pos.count; i++) {
+    const y = pos.getY(i), z = pos.getZ(i)
+    let k = 1
+    const nz = Math.max(0, (z - hl * 0.42) / (hl * 0.58))
+    k *= 1 - nz * nz * (1 - spec.nose)
+    const tz = Math.max(0, (-z - hl * 0.55) / (hl * 0.45))
+    k *= 1 - tz * tz * (1 - spec.tail)
+    k *= 1 + Math.exp(-(((z + hl * 0.5) / (hl * 0.32)) ** 2)) * spec.haunch
+    if (y > spec.belt) k *= 1 - Math.min(1, (y - spec.belt) / spec.drop) * (1 - spec.cab)
+    if (y < 0.2) k *= 0.9
+    for (const z0 of [1.35, -1.35]) {
+      const dz = (z - z0) / 0.48, dy = (y - 0.36) / 0.42, r2 = dz * dz + dy * dy
+      if (r2 < 1 && y < 0.62) k *= 1 - (1 - r2) * 0.2
+    }
+    xs[i] = pos.getX(i) * Math.max(0.46, k)
+  }
+  for (let i = 0; i < pos.count; i++) pos.setX(i, xs[i])
+  geo.computeVertexNormals()
+  const nrm = geo.attributes.normal, uv = geo.attributes.uv
+  for (let i = 0; i < pos.count; i++) {
+    const y = pos.getY(i), z = pos.getZ(i), x = pos.getX(i)
+    if (Math.abs(nrm.getX(i)) > Math.abs(nrm.getY(i))) uv.setXY(i, (z + hl) / d.l, Math.min(1.2, y / 1.15))
+    else uv.setXY(i, x / d.w + 0.5, (z + hl) / d.l)
+  }
+  const body = add(new THREE.Mesh(geo, bodyMat))
+  body.position.y = 0.02
+
+  const glassAt = (a, b, width, windshield) => {
+    const az = a[0] * hl, ay = a[1], bz = b[0] * hl, by = b[1]
+    const my = (ay + by) / 2, mz = (az + bz) / 2
+    const len = Math.max(0.2, Math.hypot(bz - az, by - ay))
+    const pane = add(new THREE.Mesh(new THREE.PlaneGeometry(width, len * 0.92), glassMat), false)
+    if (windshield) pane.userData.windshield = true
+    pane.position.set(0, my, mz)
+    pane.lookAt(0, my + (az - bz), mz + (by - ay))
+    return pane
+  }
+  glassAt(spec.screen[0], spec.screen[1], d.cabW * 0.78, true)
+  glassAt(spec.rear[0], spec.rear[1], d.cabW * 0.7, false)
+
+  const win = new THREE.Shape()
+  const wpts = spec.side.map(([z, y]) => new THREE.Vector2(z * hl, y))
+  win.moveTo(wpts[0].x, wpts[0].y)
+  for (const v of wpts.slice(1)) win.lineTo(v.x, v.y)
+  win.lineTo(wpts[0].x, wpts[0].y)
+  for (const x of [-1, 1]) {
+    const sg = add(new THREE.Mesh(new THREE.ShapeGeometry(win), glassMat), false)
+    sg.rotation.y = x > 0 ? Math.PI / 2 : -Math.PI / 2
+    sg.position.set(x * (d.w * 0.5 * spec.cab + 0.02), 0, 0)
+    if (x < 0) sg.scale.x = -1
+    const belt = add(new THREE.Mesh(new THREE.BoxGeometry(0.015, 0.02, d.l * 0.72), chromeMat), false)
+    belt.position.set(x * (d.w * 0.5 * 0.96), spec.belt, 0)
+    const mir = add(new THREE.Mesh(new THREE.SphereGeometry(0.07, 6, 5), chromeMat), false)
+    mir.scale.set(1.3, 0.75, 0.9)
+    mir.position.set(x * (d.w / 2 + 0.04), spec.belt + 0.08, spec.screen[0][0] * hl)
+    // Rayo GT y Neón X: sin los arcos negros altos (parecían una jaula de juguete)
+    if (!spec.noArches) for (const zn of [0.58, -0.58]) {
+      const arch = add(new THREE.Mesh(new THREE.TorusGeometry(zn < 0 && spec.haunch > 0.07 ? 0.52 : 0.46, 0.035, 4, 12, Math.PI), trimMat), false)
+      arch.rotation.y = Math.PI / 2
+      arch.position.set(x * (d.w / 2 * (zn < 0 ? 1.02 : 0.98)), 0.34, zn * hl)
+    }
+  }
+  const mouth = add(new THREE.Mesh(new THREE.PlaneGeometry(d.w * spec.nose * 0.7, 0.16), new THREE.MeshStandardMaterial({ color: 0x070709, roughness: 0.7 })), false)
+  mouth.position.set(0, 0.22, hl + 0.01)
+  const splitter = add(new THREE.Mesh(new THREE.BoxGeometry(d.w * 0.92, 0.03, 0.28), trimMat), false)
+  splitter.position.set(0, 0.1, hl - 0.02)
+  if (d.roofScoop) {
+    const rs = add(new THREE.Mesh(new RoundedBoxGeometry(0.42, 0.08, 0.36, 2, 0.03), trimMat))
+    rs.position.set(0, 1.12, -0.15)
+  }
+  if (d.fins) for (const x of [-0.42, 0.42]) {
+    const f = add(new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.16, 0.9), bodyMat))
+    f.position.set(x, spec.deck + 0.1, -hl * 0.55)
+  }
+  if (d.intakes) for (const x of [-1, 1]) {
+    const it = add(new THREE.Mesh(new RoundedBoxGeometry(0.05, 0.16, 0.55, 2, 0.02), trimMat))
+    it.position.set(x * (d.w / 2 * spec.nose), 0.22, hl * 0.35)
+  }
+  if (d.ducktail) {
+    const dt = add(new THREE.Mesh(new RoundedBoxGeometry(d.w * 0.72, 0.05, 0.28, 2, 0.02), bodyMat))
+    dt.position.set(0, spec.deck + 0.04, -hl + 0.2)
+    dt.rotation.x = -0.35
+  }
+
+  const hood = new THREE.Object3D()
+  hood.position.set(0, spec.hood[1] - d.hoodH / 2, spec.hood[0] * hl)
+  hood.rotation.x = spec.rake
+  add(hood, false)
+  const roof = Math.max(...spec.pts.map((q) => q[1]))
+  const top = d.hatch ? roof - d.cabH + 0.05 : spec.deck - 0.02
+  // cámara capó: sobre la parte delantera del capó, ~30 cm por encima de la chapa, para que el
+  // capó quede como una franja fina abajo y se vea la pista (antes iba dentro de la carrocería)
+  const camZf = 0.7
+  let hoodY = spec.hood[1]
+  for (let i = 1; i < spec.pts.length - 1; i++) {
+    const [za, ya] = spec.pts[i], [zb, yb] = spec.pts[i + 1]
+    if (za >= camZf && zb <= camZf) { hoodY = ya + (yb - ya) * ((za - camZf) / Math.max(1e-3, za - zb)); break }
+  }
+  const cam = { y: hoodY + 0.02 + 0.035 + 0.3, z: camZf * hl }
+  // cabina: ojo del piloto bajo el borde superior del parabrisas, salpicadero tras su base
+  const [sb, st] = spec.screen
+  const seat = { y: st[1] - 0.2, z: st[0] * hl - 0.38, cowlZ: sb[0] * hl - 0.12 }
+  return { top, hood, cam, seat }
+}
+
+export function buildCarMesh(cfg, { seed = 0, lite = false } = {}) {
   const m = MODEL_BY_ID[cfg.model] || MODELS[0]
   const d = m.dims
   const root = new THREE.Group()
   const finish = FINISHES.find((f) => f.id === cfg.finish) || FINISHES[0]
-  const bodyMat = new THREE.MeshPhysicalMaterial({
+  const Body = lite ? THREE.MeshStandardMaterial : THREE.MeshPhysicalMaterial
+  const coat = lite ? {} : { clearcoat: finish.clearcoat, clearcoatRoughness: finish.ccr, ior: 1.5, specularIntensity: 1 }
+  const bodyMat = new Body({
     color: 0xffffff, map: liveryTexture(cfg), metalness: finish.metalness, roughness: finish.roughness,
-    clearcoat: finish.clearcoat, clearcoatRoughness: finish.ccr, envMapIntensity: 1.2,
+    envMapIntensity: lite ? 0.7 : 1.55, ...coat,
   })
-  if (finish.sheen) { bodyMat.sheen = 1; bodyMat.sheenColor = new THREE.Color(cfg.vinylColor || '#ffffff'); bodyMat.sheenRoughness = 0.35 }
-  const plainMat = new THREE.MeshPhysicalMaterial({ color: cfg.paint, metalness: finish.metalness, roughness: finish.roughness, clearcoat: finish.clearcoat, clearcoatRoughness: finish.ccr })
-  const trimMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.5, metalness: 0.4, map: carbonTex() })
-  const glassMat = new THREE.MeshPhysicalMaterial({ color: 0x0d1622, metalness: 0.2, roughness: 0.04, clearcoat: 1, transparent: true, opacity: 0.82, envMapIntensity: 1.6 })
-  const chromeMat = new THREE.MeshStandardMaterial({ color: 0xd8dce4, metalness: 1, roughness: 0.12 })
+  if (!lite && finish.sheen) { bodyMat.sheen = 0.35; bodyMat.sheenColor = new THREE.Color(cfg.vinylColor || '#ffffff'); bodyMat.sheenRoughness = 0.5 }
+  const plainMat = new Body({ color: cfg.paint, metalness: finish.metalness, roughness: finish.roughness, envMapIntensity: lite ? 0.6 : 1.45, ...coat })
+  const trimMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.55, metalness: 0.15, map: carbonTex(), envMapIntensity: lite ? 0.3 : 0.55 })
+  const glassMat = lite
+    ? new THREE.MeshStandardMaterial({ color: 0x0d1622, metalness: 0, roughness: 0.08, transparent: true, opacity: 0.55, envMapIntensity: 0.6 })
+    : new THREE.MeshPhysicalMaterial({ color: 0x0d1622, metalness: 0, roughness: 0.02, ior: 1.52, transparent: true, opacity: 0.55, envMapIntensity: 1.7, specularIntensity: 1 })
+  const chromeMat = lite
+    ? new THREE.MeshStandardMaterial({ color: 0xd8dce4, metalness: 1, roughness: 0.2, envMapIntensity: 0.8 })
+    : new THREE.MeshPhysicalMaterial({ color: 0xd8dce4, metalness: 1, roughness: 0.16, envMapIntensity: 1.8, clearcoat: 0.15, clearcoatRoughness: 0.08, ior: 1.5 })
   const add = (mesh, shadow = true) => { mesh.castShadow = shadow; root.add(mesh); return mesh }
 
-  let top, hood
-  if (d.muscle) ({ top, hood } = buildMuscle(d, { bodyMat, trimMat, glassMat, chromeMat, add }))
-  else {
-  // lower body
-  const lowerGeo = new RoundedBoxGeometry(d.w, d.h, d.l, 4, d.boxy ? 0.12 : d.round ? 0.24 : 0.2)
-  wedge(lowerGeo, d.l, d.wedge)
-  const body = add(new THREE.Mesh(lowerGeo, bodyMat)); body.position.y = 0.05 + (d.h - 0.5) / 2
-
-  top = 0.05 + d.h - 0.25 // y of the body's top surface (approx.)
-  // hood
-  const hoodL = d.hatch ? 1.2 : d.boxy ? 1.9 : 1.6
-  hood = add(new THREE.Mesh(new RoundedBoxGeometry(d.w * 0.86, d.hoodH, hoodL, 3, Math.min(0.07, d.hoodH / 2 - 0.01)), bodyMat))
-  hood.position.set(0, top + d.hoodH / 2 - 0.04, d.l / 2 - hoodL / 2 - 0.35)
-  hood.rotation.x = 0.04 + d.wedge * 0.3
-  if (d.scoop) {
-    const sc = add(new THREE.Mesh(new RoundedBoxGeometry(0.62, 0.16, 0.8, 2, 0.05), trimMat)); sc.position.set(0, top + d.hoodH + 0.02, 1.15)
-  }
-  // arches
-  for (const x of [-1, 1]) for (const z of [1.38, -1.38]) {
-    const fl = add(new THREE.Mesh(new THREE.SphereGeometry(0.55, 14, 8, 0, Math.PI * 2, 0, Math.PI / 2), plainMat))
-    fl.scale.set(d.round ? 0.34 : 0.26, d.boxy ? 0.36 : 0.46, 0.98)
-    fl.position.set(x * (d.w / 2 - 0.1), 0.14 + (d.h - 0.5) * 0.6, z)
-  }
-  // cabin
-  const cabGeo = new RoundedBoxGeometry(d.cabW, d.cabH, d.cabL, 4, d.boxy ? 0.14 : 0.24)
-  taperTop(cabGeo, d.taper)
-  const cabin = add(new THREE.Mesh(cabGeo, plainMat)); cabin.position.set(0, top + d.cabH / 2 - 0.02, d.cabZ)
-  cabin.userData.hideInCockpit = true
-  const cy = top + d.cabH * 0.55
-  const ws = add(new THREE.Mesh(new RoundedBoxGeometry(d.cabW * 0.88, d.cabH * 0.9, 0.06, 2, 0.03), glassMat), false)
-  ws.userData.windshield = true; ws.position.set(0, cy, d.cabZ + d.cabL / 2 + 0.02); ws.rotation.x = d.boxy ? -0.45 : -0.65
-  const rg = add(new THREE.Mesh(new RoundedBoxGeometry(d.cabW * 0.8, d.cabH * 0.75, 0.06, 2, 0.03), glassMat), false)
-  rg.position.set(0, cy, d.cabZ - d.cabL / 2 - 0.02); rg.rotation.x = d.hatch ? 0.25 : 0.6
-  rg.userData.hideInCockpit = true
-  for (const x of [-1, 1]) {
-    const sg = add(new THREE.Mesh(new RoundedBoxGeometry(0.05, d.cabH * 0.6, d.cabL * 0.7, 2, 0.02), glassMat), false)
-    sg.position.set(x * (d.cabW / 2) * (1 - (1 - d.taper) * 0.5), cy, d.cabZ)
-    sg.userData.hideInCockpit = true
-    const mir = add(new THREE.Mesh(new RoundedBoxGeometry(0.2, 0.12, 0.26, 2, 0.05), bodyMat))
-    mir.position.set(x * (d.w / 2 + 0.02), top + 0.12, d.cabZ + d.cabL / 2 - 0.1)
-  }
-  if (d.roofScoop) { const rs = add(new THREE.Mesh(new RoundedBoxGeometry(0.5, 0.1, 0.5, 2, 0.04), trimMat)); rs.position.set(0, top + d.cabH + 0.02, d.cabZ + 0.4) }
-  if (d.fins) for (const x of [-0.45, 0.45]) { const f = add(new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.22, 1.2), plainMat)); f.position.set(x, top + 0.12, d.cabZ - d.cabL / 2 - 0.5) }
-  if (d.intakes) for (const x of [-1, 1]) { const it = add(new THREE.Mesh(new RoundedBoxGeometry(0.06, 0.24, 0.8, 2, 0.02), trimMat)); it.position.set(x * (d.w / 2 + 0.005), 0.12, -0.75) }
-  if (d.ducktail) { const dt = add(new THREE.Mesh(new RoundedBoxGeometry(d.w * 0.8, 0.08, 0.4, 2, 0.03), plainMat)); dt.position.set(0, top + 0.04, -d.l / 2 + 0.25); dt.rotation.x = -0.25 }
-
-  }
-  // bumpers, skirts, splitter, diffuser
-  if (!d.muscle) {
+  let top, hood, cam, seat
+  if (d.muscle) ({ top, hood, cam } = buildMuscle(d, { bodyMat, trimMat, glassMat, chromeMat, add }))
+  else ({ top, hood, cam, seat } = buildHull(m, d, { bodyMat, trimMat, glassMat, chromeMat, add }))
+  // cabina modelada solo en el coche del jugador (los rivales "lite" no la necesitan: menos draw calls)
+  const cockpit = lite ? null : addCockpit(root, d, seat || { y: 0.8, z: -0.05, cowlZ: 0.5 })
+  // bumpers only on the old box bodies; the hull already has splitter and intake
+  if (d.boxy) {
   const fb = add(new THREE.Mesh(new RoundedBoxGeometry(d.w * 0.98, 0.22, 0.32, 3, 0.1), trimMat)); fb.position.set(0, -0.06, d.l / 2 - 0.1)
   const rb = add(new THREE.Mesh(new RoundedBoxGeometry(d.w * 0.98, 0.24, 0.3, 3, 0.1), trimMat)); rb.position.set(0, -0.04, -d.l / 2 + 0.08)
   }
-  for (const x of [-1, 1]) { const sk = add(new THREE.Mesh(new RoundedBoxGeometry(0.1, 0.12, 2.0, 2, 0.04), trimMat)); sk.position.set(x * (d.w / 2 + 0.01), -0.17, 0) }
+  if (d.muscle) for (const x of [-1, 1]) { const sk = add(new THREE.Mesh(new RoundedBoxGeometry(0.1, 0.12, 2.0, 2, 0.04), trimMat)); sk.position.set(x * (d.w / 2 + 0.01), -0.17, 0) }
   // exhaust tips
   const exN = m.sound.cyl >= 8 ? 2 : 1
   for (let i = 0; i < exN * 2; i++) {
@@ -448,6 +666,9 @@ export function buildCarMesh(cfg, { seed = 0 } = {}) {
   }
   const hm = new THREE.Mesh(new THREE.PlaneGeometry(0.62, 0.62), decalMat(hoodTexture(cfg, seed)))
   hm.rotation.x = -Math.PI / 2 + hood.rotation.x; hm.position.set(0, hood.position.y + d.hoodH / 2 + 0.012, hood.position.z + 0.1)
+  // v2.7: el emblema es un plano cuadrado de 62 cm pegado al capó; en la cámara de capó quedaba justo
+  // debajo del objetivo (Neón X) y se veía como un cuadrado plano. Solo se oculta en esa cámara.
+  hm.userData.hoodHide = true
   root.add(hm)
   const pm = new THREE.MeshStandardMaterial({ map: plateTexture(`${String(cfg.number ?? 7).padStart(2, '0')}-${m.id.slice(0, 3).toUpperCase()}`), roughness: 0.5 })
   const pf = new THREE.Mesh(new THREE.PlaneGeometry(0.52, 0.13), pm); pf.position.set(0, -0.02, d.l / 2 + 0.065); root.add(pf)
@@ -456,23 +677,25 @@ export function buildCarMesh(cfg, { seed = 0 } = {}) {
   // lights
   const lightMat = new THREE.MeshStandardMaterial({ color: 0xfff2cc, emissive: 0xffe9a8, emissiveIntensity: 1.4 })
   const headLightMeshes = []
+  const wg = wheelGeos()
   if (d.muscle) {
     for (const x of [-0.82, -0.56, 0.56, 0.82]) {
-      const hl = new THREE.Mesh(new THREE.CircleGeometry(0.1, 18), lightMat.clone())
-      hl.position.set(x, 0.2, d.l / 2 + 0.012); root.add(hl); headLightMeshes.push(hl)
-      const bezel = new THREE.Mesh(new THREE.TorusGeometry(0.11, 0.02, 6, 18), chromeMat); bezel.position.copy(hl.position); root.add(bezel)
+      const hl = new THREE.Mesh(wg.eye, lightMat)
+      hl.position.set(x, 0.2, d.l / 2 + 0.012); hl.userData.hoodHide = true; root.add(hl); headLightMeshes.push(hl)
+      if (!lite) { const bezel = new THREE.Mesh(wg.bezel, chromeMat); bezel.position.copy(hl.position); root.add(bezel) }
     }
   } else for (const x of [-0.68, 0.68]) {
-    const hl = new THREE.Mesh(new THREE.CapsuleGeometry(0.07, 0.3, 4, 10), lightMat.clone())
-    hl.rotation.z = Math.PI / 2; hl.position.set(x, 0.14, d.l / 2 - 0.02); root.add(hl); headLightMeshes.push(hl)
+    const hl = new THREE.Mesh(wg.head, lightMat)
+    hl.rotation.z = Math.PI / 2; hl.position.set(x, 0.14, d.l / 2 - 0.02); hl.userData.hoodHide = true; root.add(hl); headLightMeshes.push(hl)
   }
   const tailMat = new THREE.MeshStandardMaterial({ color: 0xaa0000, emissive: 0xff0000, emissiveIntensity: 0.7 })
+  const tailGeo = d.muscle ? wg.tailShort : wg.tail
   for (const x of d.muscle ? [-0.6, -0.2, 0.2, 0.6] : [-0.72, 0.72]) {
-    const tl = new THREE.Mesh(new THREE.CapsuleGeometry(0.06, d.muscle ? 0.26 : 0.36, 4, 10), tailMat)
+    const tl = new THREE.Mesh(tailGeo, tailMat)
     tl.rotation.z = Math.PI / 2; tl.position.set(x, 0.22, -d.l / 2 - 0.03); root.add(tl)
   }
   // LED scanner bar (CochesAI signature)
-  const scannerGroup = new THREE.Group(); scannerGroup.position.set(0, d.muscle ? -0.05 : 0.28, d.l / 2 + (d.muscle ? 0.08 : -0.1))
+  const scannerGroup = new THREE.Group(); scannerGroup.userData.hoodHide = true; scannerGroup.position.set(0, d.muscle ? -0.05 : 0.28, d.l / 2 + (d.muscle ? 0.08 : -0.1))
   if (d.muscle) scannerGroup.scale.set(0.7, 0.6, 1)
   const barGeo = new THREE.BoxGeometry(0.14, 0.06, 0.06)
   const scannerLeds = []
@@ -482,94 +705,26 @@ export function buildCarMesh(cfg, { seed = 0 } = {}) {
   }
   root.add(scannerGroup)
 
-  const cockpit = addCockpit(root, d, top)
-
-  const headLightL = new THREE.SpotLight(0xfff0d0, 2.2, 55, Math.PI / 4.5, 0.5, 1)
-  const headLightR = new THREE.SpotLight(0xfff0d0, 2.2, 55, Math.PI / 4.5, 0.5, 1)
-  headLightL.position.set(-0.7, 0.2, d.l / 2 + 0.1); headLightR.position.set(0.7, 0.2, d.l / 2 + 0.1)
-  headLightL.target.position.set(-0.9, 0, 16); headLightR.target.position.set(0.9, 0, 16)
-  root.add(headLightL, headLightL.target, headLightR, headLightR.target)
-  const scannerLight = new THREE.PointLight(0xff1a1a, 1.8, 8, 2); scannerLight.position.set(0, 0.35, d.l / 2); root.add(scannerLight)
-
-  return { root, bodyMat, hood, headLightMeshes, scannerLeds, scannerGroup, headLightL, headLightR, scannerLight, model: m, cockpit }
-}
-
-/** Salpicadero, pilares y volante. La cámara de cabina se sienta en `eye`. */
-function addCockpit(root, d, top) {
-  const muscle = !!d.muscle
-  const group = new THREE.Group()
-  group.name = 'cockpit'
-  group.userData.cockpit = true
-  const dashMat = new THREE.MeshStandardMaterial({ color: 0x16120f, roughness: 0.78, metalness: 0.06 })
-  const hide = new THREE.MeshStandardMaterial({ color: 0x2a211c, roughness: 0.62, metalness: 0.12 })
-  const wheelMat = new THREE.MeshStandardMaterial({ color: 0x101010, roughness: 0.42, metalness: 0.35 })
-  const brass = new THREE.MeshStandardMaterial({ color: 0xc6a36a, roughness: 0.28, metalness: 0.82 })
-  const amber = new THREE.MeshStandardMaterial({ color: 0x3a2410, emissive: 0xff9a1f, emissiveIntensity: 0.85 })
-  const red = new THREE.MeshStandardMaterial({ color: 0x2a100c, emissive: 0xff3a2a, emissiveIntensity: 0.7 })
-
-  const eye = new THREE.Vector3(
-    -0.34,
-    muscle ? 0.8 : top + d.cabH * 0.62,
-    muscle ? -0.05 : d.cabZ - 0.02,
-  )
-  const cowlZ = muscle ? 0.5 : d.cabZ + d.cabL * 0.38
-  const dashW = Math.min(d.cabW * 0.96, d.w * 0.78)
-
-  const dash = new THREE.Mesh(new THREE.BoxGeometry(dashW, 0.1, 0.46), dashMat)
-  dash.position.set(0, eye.y - 0.3, cowlZ - 0.02)
-  group.add(dash)
-  const roll = new THREE.Mesh(new THREE.BoxGeometry(dashW * 0.96, 0.05, 0.1), hide)
-  roll.position.set(0, eye.y - 0.22, cowlZ + 0.12)
-  group.add(roll)
-  const pad = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.035, 0.16), hide)
-  pad.position.set(eye.x, eye.y - 0.2, cowlZ - 0.02)
-  group.add(pad)
-
-  for (const x of [-1, 1]) {
-    const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.62, 0.05), dashMat)
-    pillar.position.set(x * dashW * 0.46, eye.y + 0.02, cowlZ + 0.02)
-    pillar.rotation.x = -0.42
-    group.add(pillar)
+  let headLightL = null, headLightR = null, scannerLight = null
+  if (!lite) {
+    headLightL = new THREE.SpotLight(0xfff0d0, 2.2, 55, Math.PI / 4.5, 0.5, 1)
+    headLightR = new THREE.SpotLight(0xfff0d0, 2.2, 55, Math.PI / 4.5, 0.5, 1)
+    headLightL.position.set(-0.7, 0.2, d.l / 2 + 0.1); headLightR.position.set(0.7, 0.2, d.l / 2 + 0.1)
+    headLightL.target.position.set(-0.9, 0, 16); headLightR.target.position.set(0.9, 0, 16)
+    root.add(headLightL, headLightL.target, headLightR, headLightR.target)
+    scannerLight = new THREE.PointLight(0xff1a1a, 1.8, 8, 2); scannerLight.position.set(0, 0.35, d.l / 2); root.add(scannerLight)
   }
-  const header = new THREE.Mesh(new THREE.BoxGeometry(dashW, 0.05, 0.28), dashMat)
-  header.position.set(0, eye.y + 0.2, cowlZ - 0.22)
-  group.add(header)
-  const mirror = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.07, 0.02), brass)
-  mirror.position.set(0.02, eye.y + 0.16, eye.z + 0.22)
-  group.add(mirror)
 
-  const wheel = new THREE.Group()
-  wheel.add(new THREE.Mesh(new THREE.TorusGeometry(0.155, 0.016, 8, 20), wheelMat))
-  for (let i = 0; i < 3; i++) {
-    const spoke = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.13, 0.012), wheelMat)
-    spoke.position.y = 0.045
-    spoke.rotation.z = i * (Math.PI * 2 / 3)
-    wheel.add(spoke)
+  // Rayo GT y Neón X: la carrocería iba flotando muy por encima de las ruedas (aire de juguete);
+  // se baja entera para que las ruedas queden encajadas bajo la chapa. La física no cambia.
+  const lower = !d.muscle && (/** @type {Record<string, any>} */ (HULL))[m.id]?.lower
+  if (lower) {
+    for (const o of root.children) o.position.y -= lower
+    if (cam) cam = { ...cam, y: cam.y - lower }
+    if (cockpit) cockpit.eye.y -= lower // el salpicadero ya baja con root; el ojo también
   }
-  const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 0.025, 12), brass)
-  hub.rotation.x = Math.PI / 2
-  wheel.add(hub)
-  wheel.position.set(eye.x, eye.y - 0.2, cowlZ - 0.08)
-  group.add(wheel)
 
-  const g1 = new THREE.Mesh(new THREE.CircleGeometry(0.038, 14), amber)
-  const g2 = new THREE.Mesh(new THREE.CircleGeometry(0.03, 14), red)
-  g1.position.set(eye.x + 0.02, eye.y - 0.25, cowlZ + 0.04)
-  g2.position.set(eye.x + 0.12, eye.y - 0.26, cowlZ + 0.02)
-  g1.rotation.y = Math.PI
-  g2.rotation.y = Math.PI
-  group.add(g1, g2)
-
-  const seat = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.34, 0.1), hide)
-  seat.position.set(eye.x, eye.y - 0.28, eye.z - 0.28)
-  group.add(seat)
-
-  const lamp = new THREE.PointLight(0xffb060, 0.55, 1.1, 2)
-  lamp.position.set(eye.x, eye.y - 0.02, eye.z + 0.08)
-  group.add(lamp)
-
-  root.add(group)
-  return { wheel, eye, lamp }
+  return { root, bodyMat, hood, hoodCam: cam, cockpit, headLightMeshes, scannerLeds, scannerGroup, headLightL, headLightR, scannerLight, model: m }
 }
 
 /**
@@ -591,7 +746,7 @@ function buildMuscle(d, { bodyMat, trimMat, glassMat, chromeMat, add }) {
   ]
   sh.moveTo(pts[0][0], pts[0][1]); for (const [z, y] of pts.slice(1)) sh.lineTo(z, y)
   // wheel arches cut-outs are faked by black arch rings; keep the slab solid for robustness
-  const geo = new THREE.ExtrudeGeometry(sh, { depth: W, bevelEnabled: true, bevelThickness: 0.06, bevelSize: 0.05, bevelSegments: 2, curveSegments: 4, steps: 6 })
+  const geo = new THREE.ExtrudeGeometry(sh, { depth: W, bevelEnabled: true, bevelThickness: 0.06, bevelSize: 0.05, bevelSegments: 1, curveSegments: 3, steps: 4 })
   geo.translate(0, 0, -W / 2)
   geo.rotateY(-Math.PI / 2)
   // coke bottle + tumblehome
@@ -626,10 +781,10 @@ function buildMuscle(d, { bodyMat, trimMat, glassMat, chromeMat, add }) {
     if (x < 0) sgm.scale.x = -1
     // chrome window trim
     const tr = add(new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.02, 1.8), chromeMat), false); tr.position.set(x * 1.03, 0.56, -0.35)
-    const mir = add(new THREE.Mesh(new THREE.SphereGeometry(0.08, 10, 8), chromeMat)); mir.scale.set(1.2, 0.8, 1); mir.position.set(x * (W / 2 + 0.02), 0.6, 0.45)
+    const mir = add(new THREE.Mesh(new THREE.SphereGeometry(0.08, 6, 5), chromeMat), false); mir.scale.set(1.2, 0.8, 1); mir.position.set(x * (W / 2 + 0.02), 0.6, 0.45)
     // arch lips (black rings) front + bigger rear
     for (const [z, r] of [[1.35, 0.47], [-1.35, 0.53]]) {
-      const arch = add(new THREE.Mesh(new THREE.TorusGeometry(r, 0.04, 6, 20, Math.PI), trimMat), false)
+      const arch = add(new THREE.Mesh(new THREE.TorusGeometry(r, 0.04, 4, 12, Math.PI), trimMat), false)
       arch.rotation.y = Math.PI / 2; arch.position.set(x * (W / 2 + (z < 0 ? 0.08 : 0.03)), -0.28, z)
     }
     // side scallop / rocker chrome
@@ -649,9 +804,12 @@ function buildMuscle(d, { bodyMat, trimMat, glassMat, chromeMat, add }) {
   const bulge = add(new THREE.Mesh(new RoundedBoxGeometry(0.8, 0.07, 1.4, 2, 0.03), bodyMat)); bulge.position.set(0, 0.5, 1.45)
   const scoop = add(new THREE.Mesh(new RoundedBoxGeometry(0.5, 0.14, 0.45, 2, 0.04), trimMat)); scoop.position.set(0, 0.57, 1.3)
   const mouth = add(new THREE.Mesh(new THREE.PlaneGeometry(0.42, 0.08), new THREE.MeshBasicMaterial({ color: 0x000000 })), false); mouth.position.set(0, 0.58, 1.53)
+  // v2.7: desde la cámara de capó (justo encima del morro) el abultado y la toma de aire se veían como
+  // una losa cuadrada flotando en el centro del capó; solo se ocultan en esa cámara (se siguen viendo por fuera)
+  for (const o of [bulge, scoop, mouth]) o.userData.hoodHide = true
   // gas cap + rear panel chrome strip
   const strip = add(new THREE.Mesh(new THREE.BoxGeometry(W * 0.8, 0.03, 0.02), chromeMat), false); strip.position.set(0, 0.32, -hl - 0.01)
   const hood = bulge
   hood.rotation.x = 0
-  return { top: 0.47, hood }
+  return { top: 0.47, hood, cam: { y: 0.9, z: 1.7 } }
 }

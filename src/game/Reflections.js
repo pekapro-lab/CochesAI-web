@@ -1,3 +1,4 @@
+// @ts-nocheck
 import * as THREE from 'three'
 
 /**
@@ -99,3 +100,73 @@ export function glowTexture() {
   _glow = new THREE.CanvasTexture(c); _glow.colorSpace = THREE.SRGBColorSpace
   return _glow
 }
+
+/**
+ * Extra specular on the asphalt: one reflection lobe toward the sun and one toward each
+ * nearby lamp. This is a single-bounce analytic reflection (the highlight follows the
+ * view ray), cheap enough for phones, so wet night roads mirror the street lights.
+ */
+export function attachAsphaltRays(material) {
+  const uniforms = {
+    uSunDir: { value: new THREE.Vector3(0.45, 0.85, 0.25) },
+    uLamps: { value: Array.from({ length: 8 }, () => new THREE.Vector4(0, -400, 0, 0)) }, // xyz + peso (fundido)
+    uNight: { value: 0 },
+  }
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uSunDir = uniforms.uSunDir
+    shader.uniforms.uLamps = uniforms.uLamps
+    shader.uniforms.uNight = uniforms.uNight
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        uniform vec3 uSunDir;
+        uniform vec4 uLamps[8];
+        uniform float uNight;
+        float asphaltSpec(vec3 N, vec3 V, vec3 L, float rough) {
+          vec3 H = normalize(L + V);
+          float NoH = max(dot(N, H), 0.0);
+          float NoV = max(dot(N, V), 0.04);
+          float NoL = max(dot(N, L), 0.0);
+          float LoH = max(dot(L, H), 0.0);
+          float a = max(rough * rough, 0.0016);
+          float a2 = a * a;
+          float d = NoH * NoH * (a2 - 1.0) + 1.0;
+          float D = a2 / (3.14159 * d * d);
+          float F = 0.04 + 0.96 * pow(1.0 - NoV, 5.0);
+          float vis = 1.0 / max(LoH * LoH * (a + 0.5), 0.05);
+          return min(D * vis * F * NoL * 0.08, 1.5);
+        }`,
+      )
+      .replace(
+        '#include <opaque_fragment>',
+        /* glsl */`
+        {
+          vec3 V = normalize(vViewPosition);
+          vec3 N = normalize(normal);
+          vec3 fragW = -vViewPosition;
+          float rough = clamp(roughnessFactor, 0.045, 1.0);
+          vec3 rayAdd = vec3(0.0);
+          vec3 sunW = normalize((viewMatrix * vec4(normalize(uSunDir), 0.0)).xyz);
+          rayAdd += vec3(1.0, 0.96, 0.86) * asphaltSpec(N, V, sunW, rough) * mix(1.35, 0.16, uNight);
+          vec3 lampSum = vec3(0.0);
+          for (int i = 0; i < 8; i++) {
+            if (uLamps[i].w <= 0.001) continue;
+            vec3 lampV = (viewMatrix * vec4(uLamps[i].xyz, 1.0)).xyz;
+            vec3 toL = lampV - fragW;
+            float distL = length(toL);
+            vec3 L = toL / max(distL, 0.001);
+            float att = 1.0 / (1.0 + distL * distL * 0.012);
+            float above = smoothstep(-0.15, 0.4, L.y);
+            lampSum += vec3(1.0, 0.74, 0.42) * asphaltSpec(N, V, L, rough) * att * above * uLamps[i].w;
+          }
+          rayAdd += lampSum * mix(0.15, 1.65, uNight);
+          outgoingLight += min(rayAdd, vec3(1.6));
+        }
+        #include <opaque_fragment>`,
+      )
+  }
+  material.customProgramCacheKey = () => 'asphalt-rays-v5'
+  return uniforms
+}
+

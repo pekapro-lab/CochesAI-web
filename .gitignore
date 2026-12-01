@@ -11,3 +11,6 @@ android/keystore.properties
 android/local.properties
 android/keystore.properties
 www/
+
+# capturas de la prueba multijugador
+cochesai-mp-*.png

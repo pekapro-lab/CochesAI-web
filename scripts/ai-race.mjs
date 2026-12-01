@@ -39,8 +39,10 @@ for (const id of tracks) for (const diff of diffs) {
       simT += dt
       g._raceTick(dt, false)
       const c = g.state === 'racing' ? me.driver.update(dt, g.racers, 0) : null
-      g.world.step(1 / 90, dt, 6)
-      if (c) { g.car.update(dt, c); g._updateCheckpoint(); g._guardPhysics(dt, c) }
+      // 2.7: el bucle real del juego (Game._simulate) mueve a TODOS los coches en pasos fijos de 1/120 s
+      // (los bots ya no se conducen dentro de _raceTick); tras la meta, piloto automático como en el juego
+      g._simulate(dt, c || (g.state === 'finished' ? 'auto' : 'hold'))
+      if (c) g._updateCheckpoint()
       g._raceAfterStep(dt)
       for (const x of g.racers) maxLat[x.name] = Math.max(maxLat[x.name] || 0, x.lateral || 0)
     }

@@ -185,7 +185,9 @@ for (const id of ['norte', 'bosque', 'costa', 'sierra']) {
     return { id, lowWalls, reach, leak, fixed: g.track.sceneryFixed, scenery, gaps, gapSample, boxCount, samples, misses, maxStep: +maxStep.toFixed(3), worst, intrusions: intrusions.filter(Boolean), crestRoad, crestHit, cross }
   }, id)
   console.log(JSON.stringify(r))
-  const crestOk = r.crestRoad > 2 && r.crestHit != null && Math.abs(r.crestHit - r.crestRoad) < 0.45
+  // 2.7: los circuitos son llanos (sin las cuestas de la 2.5), así que ya no se exige una cresta > 2 m;
+  // se sigue comprobando que en el punto más alto del trazado el rayo encuentra el asfalto a su altura.
+  const crestOk = r.crestHit != null && Math.abs(r.crestHit - r.crestRoad) < 0.45
   if (r.lowWalls || r.leak || r.reach > 1.15 || r.misses || r.maxStep > 0.03 || r.intrusions.length || r.scenery || r.gaps || !crestOk) fail = true
 }
 await browser.close(); server.close()

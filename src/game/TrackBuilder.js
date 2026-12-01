@@ -1,9 +1,10 @@
+// @ts-nocheck
 import * as THREE from 'three'
-import { asphaltRoughness, streakTexture } from './Reflections.js'
+import { asphaltRoughness, streakTexture, attachAsphaltRays } from './Reflections.js'
 import { asphaltTexture, grassTexture, gravelTexture, kerbTexture, addForest, addBillboards } from './Scenery.js'
-import { addSurfaceDecals, attachSurfaceQuery } from './surfaces.js'
 import * as CANNON from 'cannon-es'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
+import { addSurfaceDecals, attachSurfaceQuery } from './surfaces.js'
 
 function catmullRom(p0, p1, p2, p3, t) {
   const t2 = t * t
@@ -15,59 +16,6 @@ function catmullRom(p0, p1, p2, p3, t) {
   )
 }
 
-
-function smoothstep(t) {
-  t = Math.max(0, Math.min(1, t))
-  return t * t * (3 - 2 * t)
-}
-
-/** Closed-loop height. Start/finish stays at 0 so the grid does not spawn on a ramp. */
-function elevationAt(id, t) {
-  if (id === 'sierra') {
-    if (t < 0.1) return 0
-    if (t < 0.38) return 15 * smoothstep((t - 0.1) / 0.28)
-    if (t < 0.5) return 15
-    if (t < 0.78) return 15 * (1 - smoothstep((t - 0.5) / 0.28))
-    return 0
-  }
-  if (id === 'norte') {
-    if (t < 0.2) return 0
-    if (t < 0.38) return 7 * smoothstep((t - 0.2) / 0.18)
-    if (t < 0.52) return 7
-    if (t < 0.72) return 7 * (1 - smoothstep((t - 0.52) / 0.2))
-    return 0
-  }
-  if (id === 'bosque') {
-    const s = Math.sin(t * Math.PI * 2)
-    const s2 = Math.sin(t * Math.PI * 4)
-    return Math.max(0, 4.8 * s + 1.6 * s2)
-  }
-  if (id === 'costa') {
-    if (t < 0.36) return 0
-    if (t < 0.52) return 5 * smoothstep((t - 0.36) / 0.16)
-    if (t < 0.64) return 5
-    if (t < 0.82) return 5 * (1 - smoothstep((t - 0.64) / 0.18))
-    return 0
-  }
-  return 0
-}
-
-function applyElevation(path, id) {
-  const n = path.length
-  const acc = new Float64Array(n)
-  for (let i = 1; i < n; i++) acc[i] = acc[i - 1] + path[i].distanceTo(path[i - 1])
-  const total = acc[n - 1] + path[0].distanceTo(path[n - 1]) || 1
-  for (let i = 0; i < n; i++) path[i].y = elevationAt(id, acc[i] / total)
-  for (let pass = 0; pass < 2; pass++) {
-    const ys = path.map((p) => p.y)
-    for (let i = 0; i < n; i++) path[i].y = (ys[(i - 1 + n) % n] + ys[i] * 2 + ys[(i + 1) % n]) / 4
-  }
-}
-
-function slopeEuler(dx, dy, dz) {
-  const horiz = Math.hypot(dx, dz) || 0.001
-  return new THREE.Euler(-Math.atan2(dy, horiz), Math.atan2(dx, dz), 0, 'YXZ')
-}
 
 function lightenHex(hex, amount) {
   const r = (hex >> 16) & 255
@@ -97,7 +45,6 @@ export function sampleLoop(controlPoints, samplesPerSeg = 12) {
 
 export function buildTrack(world, scene, def) {
   const path = sampleLoop(def.points, def.samplesPerSeg || 14)
-  applyElevation(path, def.id)
   const roadWidth = def.roadWidth || 12
   const group = new THREE.Group()
   const bodies = []
@@ -123,7 +70,7 @@ export function buildTrack(world, scene, def) {
     shape: new CANNON.Box(new CANNON.Vec3(gs, 1, gs)),
     material: groundPhysMat,
   })
-  groundBody.position.set(0, -1.8, 0)
+  groundBody.position.set(0, -1, 0)
   groundBody.collisionFilterGroup = GROUP_GROUND
   groundBody.collisionFilterMask = GROUP_CHASSIS
 
@@ -166,9 +113,15 @@ export function buildTrack(world, scene, def) {
     map: ['night-city', 'coast', 'mountain'].includes(def.theme) ? null : grassTexture(isDay),
     roughness: 0.95,
     metalness: 0.05,
+    // v2.7: el suelo se empuja hacia atrás en profundidad (ver abajo)
+    polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 4,
   })
   const ground = new THREE.Mesh(new THREE.PlaneGeometry(groundSize, groundSize), groundMat)
   ground.rotation.x = -Math.PI / 2
+  // v2.7: antes el suelo (2 triángulos gigantes a y=0) quedaba solo 2 cm por debajo del asfalto (y=0.02).
+  // Con la cámara capó (near 0.05) la profundidad de ambos se "pegaba" y el suelo liso ganaba al asfalto
+  // en fotogramas alternos: la carretera parpadeaba entre asfalto con reflejos y suelo mate → "saltos".
+  ground.position.y = -0.06
   ground.receiveShadow = true
   group.add(ground)
 
@@ -189,8 +142,8 @@ export function buildTrack(world, scene, def) {
     const side = new THREE.Vector3(-dir.z, 0, dir.x).normalize()
     const L = a.clone().addScaledVector(side, half)
     const R = a.clone().addScaledVector(side, -half)
-    L.y = a.y + 0.04
-    R.y = a.y + 0.04
+    L.y = 0.02
+    R.y = 0.02
     leftEdge.push(L)
     rightEdge.push(R)
     centerline.push(a.clone())
@@ -216,52 +169,27 @@ export function buildTrack(world, scene, def) {
   const roadMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: asphaltTexture(isDay),
-    // v2.1 sheen: satin asphalt with smoother damp patches/tyre tracks (roughnessMap) so the
-    // sun, sky and street lamps glint on it
-    roughness: isDay ? 0.95 : 0.85,
+    roughness: isDay ? 0.86 : 0.72,
     roughnessMap: asphaltRoughness(),
-    metalness: 0.06,
-    envMapIntensity: isDay ? 0.9 : 1.4,
+    metalness: 0.04,
+    envMapIntensity: isDay ? 0.85 : 0.95,
   })
   roadMat.roughnessMap.repeat.set(1, 0.25)
+  const roadRays = attachAsphaltRays(roadMat)
+  roadRays.uNight.value = isDay ? 0 : 1
   // realista · Fase 4: texturas CC0 de Poly Haven (asfalto y hierba); el procedural queda hasta que cargan
   if (localStorage.getItem('cochesai-texreal') !== 'no') {
     const base = import.meta.env.BASE_URL || '/'
     const tl = new THREE.TextureLoader()
-    const prep = (t, rx, ry, srgb) => { t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(rx, ry); t.anisotropy = 4; if (srgb) t.colorSpace = THREE.SRGBColorSpace; return t }
-    tl.load(base + 'tex/asfalto_diff.webp', (t) => { roadMat.map = prep(t, 2, 1.4, true); roadMat.color.set(isDay ? 0xc4c4c4 : 0x7a7a7a); roadMat.needsUpdate = true }, undefined, () => {})
-    tl.load(base + 'tex/asfalto_nor.webp', (t) => { roadMat.normalMap = prep(t, 2, 1.4, false); roadMat.normalScale.set(0.5, 0.5); roadMat.needsUpdate = true }, undefined, () => {})
+    const prep = (t, rx, ry, srgb) => { t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(rx, ry); t.anisotropy = 8; if (srgb) t.colorSpace = THREE.SRGBColorSpace; return t }
+    tl.load(base + 'tex/asfalto_diff.webp', (t) => { roadMat.map = prep(t, 3.2, 2.2, true); roadMat.color.set(isDay ? 0xb8b8b8 : 0x6e6e6e); roadMat.needsUpdate = true }, undefined, () => {})
+    tl.load(base + 'tex/asfalto_nor.webp', (t) => { roadMat.normalMap = prep(t, 3.2, 2.2, false); roadMat.normalScale.set(1.05, 1.05); roadMat.needsUpdate = true }, undefined, () => {})
     if (groundMat.map) tl.load(base + 'tex/hierba_diff.webp', (t) => { groundMat.map = prep(t, groundSize / 14, groundSize / 14, true); groundMat.color.set(isDay ? 0xd8e8c8 : 0x8a9a80); groundMat.needsUpdate = true }, undefined, () => {})
   }
   const road = new THREE.Mesh(roadGeo, roadMat)
   road.receiveShadow = true
   group.add(road)
-
-  // Horizontal slabs, stepped by at most 3 cm, so the climb is solid and level
-  // from curb to curb. A single pitched box left holes where two slopes met.
-  const roadThick = 1.4
-  const roadWide = roadWidth + 2.2
-  for (let i = 0; i < path.length; i++) {
-    const a = path[i]
-    const b = path[(i + 1) % path.length]
-    const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z
-    const horiz = Math.hypot(dx, dz)
-    if (horiz < 0.05) continue
-    const steps = Math.max(1, Math.ceil(Math.abs(dy) / 0.03))
-    const yaw = Math.atan2(dx, dz)
-    for (let s = 0; s < steps; s++) {
-      const t = (s + 0.5) / steps
-      const y = a.y + dy * t + 0.04
-      const body = new CANNON.Body({ mass: 0, material: groundPhysMat })
-      body.addShape(new CANNON.Box(new CANNON.Vec3(roadWide / 2, roadThick / 2, horiz / steps / 2 + 0.03)))
-      body.position.set(a.x + dx * t, y - roadThick / 2, a.z + dz * t)
-      body.quaternion.setFromEuler(0, yaw, 0)
-      body.collisionFilterGroup = GROUP_GROUND
-      body.collisionFilterMask = GROUP_CHASSIS
-      world.addBody(body)
-      bodies.push(body)
-    }
-  }
+  addEdgeLines(group, leftEdge, rightEdge, centerline)
 
   // Soft shoulder / runoff tint beside road (visual only)
   const shoulderMat = new THREE.MeshStandardMaterial({
@@ -279,12 +207,10 @@ export function buildTrack(world, scene, def) {
     const yaw = Math.atan2(dir.x, dir.z)
     const side = new THREE.Vector3(-dir.z, 0, dir.x)
     for (const sign of [1, -1]) {
-      const sh = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.08, len * 1.05), shoulderMat)
+      const sh = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.02, len * 1.9), shoulderMat)
       const pos = a.clone().addScaledVector(side, sign * (half + 1.4))
-      const bx = b.x + side.x * sign * (half + 1.4)
-      const bz = b.z + side.z * sign * (half + 1.4)
-      sh.position.set((pos.x + bx) / 2, (a.y + b.y) / 2 + 0.05, (pos.z + bz) / 2)
-      sh.rotation.copy(slopeEuler(bx - pos.x, b.y - a.y, bz - pos.z))
+      sh.position.set(pos.x, 0.015, pos.z)
+      sh.rotation.y = yaw
       sh.receiveShadow = true
       group.add(sh)
     }
@@ -324,10 +250,8 @@ export function buildTrack(world, scene, def) {
     for (const [sign, mat] of [[1, curbMatL], [-1, curbMatR]]) {
       const curb = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.12, Math.max(0.4, len * 0.98)), mat)
       const pos = a.clone().addScaledVector(side, sign * (half + 0.15))
-      const bx = b.x + side.x * sign * (half + 0.15)
-      const bz = b.z + side.z * sign * (half + 0.15)
-      curb.position.set((pos.x + bx) / 2, (a.y + b.y) / 2 + 0.08, (pos.z + bz) / 2)
-      curb.rotation.copy(slopeEuler(bx - pos.x, b.y - a.y, bz - pos.z))
+      curb.position.set(pos.x, 0.08, pos.z)
+      curb.rotation.y = yaw
       group.add(curb)
     }
 
@@ -359,8 +283,7 @@ export function buildTrack(world, scene, def) {
       while (wallLen > 0.4 && barrierIntrudes(pos, yaw, wallThick, wallLen)) wallLen *= 0.85
       if (wallLen <= 0.4) continue
       const wall = new THREE.Mesh(new THREE.BoxGeometry(wallThick, wallH, wallLen), barrierMat)
-      const roadY = (p0.y + p1.y) / 2
-      wall.position.set(pos.x, roadY + wallH / 2, pos.z)
+      wall.position.set(pos.x, wallH / 2, pos.z)
       wall.rotation.y = yaw
       wall.castShadow = true
       wall.receiveShadow = true
@@ -376,7 +299,7 @@ export function buildTrack(world, scene, def) {
       if (barrierIntrudes(cpos, yaw, colThick, wallLen)) { colThick = wallThick; cpos = pos }
       const body = new CANNON.Body({ mass: 0, material: barrierMatPhys })
       body.addShape(new CANNON.Box(new CANNON.Vec3(colThick / 2, colH / 2, wallLen / 2)))
-      body.position.set(cpos.x, roadY - 0.2 + colH / 2, cpos.z)
+      body.position.set(cpos.x, colH / 2, cpos.z)
       body.quaternion.setFromEuler(0, yaw, 0)
       body.collisionFilterGroup = GROUP_BARRIER
       body.collisionFilterMask = GROUP_CHASSIS
@@ -391,7 +314,7 @@ export function buildTrack(world, scene, def) {
   const start = path[0]
   const next = path[1]
   const sdir = new THREE.Vector3().subVectors(next, start).normalize()
-  finish.position.set(start.x, start.y + 0.08, start.z)
+  finish.position.set(start.x, 0.05, start.z)
   finish.rotation.y = Math.atan2(sdir.x, sdir.z)
   group.add(finish)
 
@@ -403,12 +326,12 @@ export function buildTrack(world, scene, def) {
     )
     const side = new THREE.Vector3(-sdir.z, 0, sdir.x)
     const p = start.clone().addScaledVector(side, sign * (half + 0.6))
-    post.position.set(p.x, start.y + 1.6, p.z)
+    post.position.set(p.x, 1.6, p.z)
     group.add(post)
   }
 
-  // Street lamps on every circuit (visual only, no colliders, outside the walls).
-  const lamps = addTrackLamps(group, path, half, distToPath, !isDay)
+  // Street lamps on every circuit (visual + a few real spot lights moved near the car).
+  const lampHeads = addTrackLamps(group, path, half, distToPath, !isDay)
 
   for (const c of group.children) c.userData.road = true
   const sceneryStart = group.children.length
@@ -439,6 +362,7 @@ export function buildTrack(world, scene, def) {
   void sceneryStart
   // Scenery check result is computed on the individual meshes, before they are merged.
   const sceneryResult = sceneryCheck()
+  // superficies (2.6 web): consulta por rueda y franjas visibles de mojado y grava (se fusionan con el resto)
   attachSurfaceQuery(world, centerline, roadWidth)
   addSurfaceDecals(group, centerline, roadWidth, isDay)
   // Performance (mobile/WebKit): merge all static meshes per material -> a few dozen draw calls
@@ -453,7 +377,7 @@ export function buildTrack(world, scene, def) {
   const spawnYaw = Math.atan2(sdir.x, sdir.z)
   const spawn = {
     x: start.x - sdir.x * 4,
-    y: (start.y || 0) + 0.55,
+    y: 0.5,
     z: start.z - sdir.z * 4,
     yaw: spawnYaw,
   }
@@ -469,7 +393,9 @@ export function buildTrack(world, scene, def) {
     id: def.id,
     lighting: def.lighting,
     sceneryCheck: () => sceneryResult,
-    lamps,
+    lamps: lampHeads.length,
+    lampHeads,
+    roadRays,
     merged,
     sceneryFixed,
     treeCount,
@@ -491,12 +417,12 @@ function addGrandstands(group, path, half, def) {
     const side = new THREE.Vector3(-dir.z, 0, dir.x)
     const base = a.clone().addScaledVector(side, half + 8)
     const stand = new THREE.Mesh(new THREE.BoxGeometry(18, 4, 6), mat)
-    stand.position.set(base.x, a.y + 2, base.z)
+    stand.position.set(base.x, 2, base.z)
     stand.rotation.y = Math.atan2(dir.x, dir.z)
     stand.castShadow = true
     group.add(stand)
     const seats = new THREE.Mesh(new THREE.BoxGeometry(17, 0.4, 5), seat)
-    seats.position.set(base.x, a.y + 3.2, base.z)
+    seats.position.set(base.x, 3.2, base.z)
     seats.rotation.y = Math.atan2(dir.x, dir.z)
     group.add(seats)
   }
@@ -576,13 +502,13 @@ function addCoastScenery(group, path, half, def) {
       const p = a.clone().addScaledVector(side, sign * dist)
       const lean = sign * 0.15
       const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.22, 5.2, 6), trunkMat)
-      trunk.position.set(p.x, p.y + 2.5, p.z)
+      trunk.position.set(p.x, 2.5, p.z)
       trunk.rotation.z = lean
       trunk.castShadow = true
       group.add(trunk)
       for (let k = 0; k < 7; k++) {
         const leaf = new THREE.Mesh(new THREE.ConeGeometry(0.55, 3.2, 4, 1, true), leafMat)
-        leaf.position.set(p.x + lean * 2.0, p.y + 4.6, p.z)
+        leaf.position.set(p.x + lean * 2.0, 4.6, p.z)
         leaf.rotation.y = (k / 7) * Math.PI * 2
         leaf.rotation.x = 1.05
         leaf.castShadow = true
@@ -657,7 +583,7 @@ function addMountainScenery(group, path, half, def) {
     const p = a.clone().addScaledVector(side, sign * (half + 5.5 + (i % 3)))
     const h = 3.5 + (i % 4) * 1.2
     const rock = new THREE.Mesh(new THREE.BoxGeometry(4.2, h, 5.5), cliffMat)
-    rock.position.set(p.x, a.y + h / 2, p.z)
+    rock.position.set(p.x, h / 2, p.z)
     rock.rotation.y = Math.atan2(dir.x, dir.z) + (i % 2) * 0.25
     rock.castShadow = true
     rock.receiveShadow = true
@@ -678,10 +604,10 @@ function addMountainScenery(group, path, half, def) {
     for (const sign of [1, -1]) {
       const p = a.clone().addScaledVector(side, sign * (half + 10 + (i % 5)))
       const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.22, 2.4, 5), trunkMat)
-      trunk.position.set(p.x, p.y + 1.2, p.z)
+      trunk.position.set(p.x, 1.2, p.z)
       group.add(trunk)
       const leaves = new THREE.Mesh(new THREE.ConeGeometry(1.5, 3.8, 7), leafMat)
-      leaves.position.set(p.x, p.y + 3.6, p.z)
+      leaves.position.set(p.x, 3.6, p.z)
       leaves.castShadow = true
       group.add(leaves)
     }
@@ -701,10 +627,10 @@ function addPines(group, path, half, leafColor = 0x1a3d28) {
       const dist = half + 4 + ((i * 17) % 9)
       const p = a.clone().addScaledVector(side, sign * dist)
       const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.25, 2.2, 5), trunkMat)
-      trunk.position.set(p.x, p.y + 1.1, p.z)
+      trunk.position.set(p.x, 1.1, p.z)
       group.add(trunk)
       const leaves = new THREE.Mesh(new THREE.ConeGeometry(1.4, 3.4, 7), leafMat)
-      leaves.position.set(p.x, p.y + 3.4, p.z)
+      leaves.position.set(p.x, 3.4, p.z)
       leaves.castShadow = true
       group.add(leaves)
     }
@@ -749,6 +675,42 @@ export function findSceneryIntrusions(group, distToPath, corridor) {
     if (meshIntrudes(c, distToPath, corridor)) out.push(c)
   }
   return out
+}
+
+/** Solid white edge lines, inset from the ribbon so they read as painted asphalt. */
+function addEdgeLines(group, leftEdge, rightEdge, centerline) {
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0xe7e9ef, roughness: 0.42, metalness: 0.02,
+    polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+  })
+  const geo = (edge, inset, width) => {
+    const pos = []
+    const idx = []
+    const n = edge.length
+    for (let i = 0; i < n; i++) {
+      const e = edge[i]
+      const c = centerline[i]
+      const dir = new THREE.Vector3(c.x - e.x, 0, c.z - e.z)
+      const len = dir.length() || 1
+      dir.multiplyScalar(1 / len)
+      const a = e.clone().addScaledVector(dir, inset)
+      const b = e.clone().addScaledVector(dir, inset + width)
+      a.y = b.y = 0.045
+      pos.push(a.x, a.y, a.z, b.x, b.y, b.z)
+    }
+    for (let i = 0; i < n; i++) {
+      const base = i * 2
+      const i2 = ((i + 1) % n) * 2
+      idx.push(base, i2, base + 1, base + 1, i2, i2 + 1)
+    }
+    const g = new THREE.BufferGeometry()
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
+    g.setIndex(idx)
+    g.computeVertexNormals()
+    return g
+  }
+  group.add(new THREE.Mesh(geo(leftEdge, 0.38, 0.16), mat))
+  group.add(new THREE.Mesh(geo(rightEdge, 0.38, 0.16), mat))
 }
 
 /** Bake and merge static meshes that share a material (and shadow flags) into one mesh each. */
@@ -810,8 +772,8 @@ function poolTexture() {
 
 /**
  * Street lamps along the circuit, alternating sides, outside the barriers (half + 3.4 m).
- * No physics bodies. At night the light is faked (no real lights): emissive lamp heads,
- * an additive glow halo, and an additive light pool painted on the road under each lamp.
+ * No physics bodies. At night the head is emissive and a few real SpotLights (owned by Game)
+ * follow the nearest heads. Returns head positions aimed at the road.
  */
 function addTrackLamps(group, path, half, distToPath, night) {
   const N = path.length
@@ -824,18 +786,19 @@ function addTrackLamps(group, path, half, distToPath, night) {
   })
   const poolMat = new THREE.MeshBasicMaterial({
     map: poolTexture(), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-    opacity: 0.85, polygonOffset: true, polygonOffsetFactor: -2,
+    opacity: 0.42, polygonOffset: true, polygonOffsetFactor: -2,
   })
   // vertical reflection streak of each lamp on the asphalt (fake, additive, no real light)
   const streakMat = new THREE.MeshBasicMaterial({
     map: streakTexture(), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-    opacity: 0.8, polygonOffset: true, polygonOffsetFactor: -3,
+    opacity: 0.5, polygonOffset: true, polygonOffsetFactor: -3,
   })
   const haloMat = new THREE.MeshBasicMaterial({
     map: poolTexture(), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0.9, fog: false, side: THREE.DoubleSide,
   })
   // ~1 lamp every 26 m
-  let acc = 0, side = 1, count = 0
+  let acc = 0, side = 1
+  const heads = []
   const spacing = 22
   for (let i = 0; i < N; i++) {
     const a = path[i], b = path[(i + 1) % N]
@@ -855,42 +818,41 @@ function addTrackLamps(group, path, half, distToPath, night) {
     const toRoad = new THREE.Vector3(a.x - p.x, 0, a.z - p.z).normalize()
     const H = 6.2
     const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.13, H, 6), poleMat)
-    const gy = a.y || 0
-    pole.position.set(p.x, gy + H / 2, p.z)
+    pole.position.set(p.x, H / 2, p.z)
     group.add(pole)
     const armLen = 2.4
     const arm = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, armLen), poleMat)
-    arm.position.set(p.x + toRoad.x * armLen / 2, gy + H - 0.05, p.z + toRoad.z * armLen / 2)
+    arm.position.set(p.x + toRoad.x * armLen / 2, H - 0.05, p.z + toRoad.z * armLen / 2)
     arm.rotation.y = Math.atan2(toRoad.x, toRoad.z)
     group.add(arm)
     const hx = p.x + toRoad.x * armLen, hz = p.z + toRoad.z * armLen
     const head = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.14, 0.7), headMat)
-    head.position.set(hx, gy + H - 0.16, hz)
+    head.position.set(hx, H - 0.16, hz)
     head.rotation.y = arm.rotation.y
     group.add(head)
+    heads.push({ x: hx, y: H - 0.16, z: hz, tx: hx + toRoad.x * 5, tz: hz + toRoad.z * 5 })
     if (night) {
       const pool = new THREE.Mesh(new THREE.CircleGeometry(8.5, 20), poolMat)
       pool.rotation.x = -Math.PI / 2
-      pool.position.set(hx + toRoad.x * 1.5, gy + 0.08, hz + toRoad.z * 1.5)
+      pool.position.set(hx + toRoad.x * 1.5, 0.045, hz + toRoad.z * 1.5)
       pool.renderOrder = 1
       group.add(pool)
       const streak = new THREE.Mesh(new THREE.PlaneGeometry(2.0, 18), streakMat)
       streak.rotation.order = 'YXZ'
       streak.rotation.set(-Math.PI / 2, Math.atan2(dir.x, dir.z) + Math.PI, 0)
-      streak.position.set(hx + toRoad.x * 0.8, gy + 0.09, hz + toRoad.z * 0.8)
+      streak.position.set(hx + toRoad.x * 0.8, 0.05, hz + toRoad.z * 0.8)
       streak.renderOrder = 1
       group.add(streak)
       // horizontal halo under the head reads as a glowing bulb from the driver's view
       for (const ry of [0, Math.PI / 2]) {
         const halo = new THREE.Mesh(new THREE.PlaneGeometry(2.2, 2.2), haloMat)
-        halo.position.set(hx, gy + H - 0.3, hz)
+        halo.position.set(hx, H - 0.3, hz)
         halo.rotation.y = ry
         halo.renderOrder = 2
         group.add(halo)
       }
     }
     void s
-    count++
   }
-  return count
+  return heads
 }

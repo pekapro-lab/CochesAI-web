@@ -58,7 +58,9 @@ jobs:
   # de física se distinga de un build roto, y porque tardan más.
   tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 45: la 2.7 simula como mucho 50 ms por fotograma y en la CI (swiftshader, dos páginas en
+    # la prueba multijugador) la carrera va a cámara lenta.
+    timeout-minutes: 45
     needs: build
     steps:
       - uses: actions/checkout@v4

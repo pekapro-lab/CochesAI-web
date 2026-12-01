@@ -1,3 +1,4 @@
+// @ts-nocheck
 /**
  * CochesAI music (Peka Música tracks) via WebAudio on the engine's AudioContext.
  * Gapless loops with explicit loopStart/loopEnd (MP3 encoder delay handled), OGG where

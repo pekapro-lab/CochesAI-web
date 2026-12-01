@@ -8,19 +8,31 @@
  *
  * enabled: false deja las cuatro ruedas nuevas todo el rato.
  * lifeSeconds: a ~160 km/h, cuánto tarda el eje delantero en llegar a ~1 de desgaste.
+ *
+ * v2.7 (portado de CochesAI-web 2.6): ajustado para la física de paso fijo. En una carrera de 3 vueltas
+ * conduciendo limpio la goma pierde un 2-3 % (matiz, no lotería); cocerla a derrapes sí se nota.
+ * El agarre nunca baja del 80 % y la curva del neumático de la 2.7 conserva su forma (solo se
+ * adelanta un poco la cima y baja algo la cola con la goma gastada).
  */
 export const COMPOUND = {
   enabled: true,
-  lifeSeconds: 210,
+  lifeSeconds: 720,
   rearWear: 1.4,
 }
 
 const OPT = 86
 
+/** @typedef {{ temp: number, wear: number }} Rubber */
+
+/** @returns {Rubber[]} */
 export function freshCompound() {
   return [0, 1, 2, 3].map(() => ({ temp: OPT, wear: 0 }))
 }
 
+/**
+ * @param {Rubber} wheel @param {number} dt
+ * @param {{ slipRad: number, speed: number, surfaceId: string, braking: boolean, handbrake: boolean, rear: boolean }} st
+ */
 export function stepCompound(wheel, dt, { slipRad, speed, surfaceId, braking, handbrake, rear }) {
   if (!COMPOUND.enabled) {
     wheel.temp = OPT
@@ -28,7 +40,7 @@ export function stepCompound(wheel, dt, { slipRad, speed, surfaceId, braking, ha
     return
   }
   const slip = Math.abs(slipRad) || 0
-  const abuse = Math.max(0, slip - 0.09)
+  const abuse = Math.max(0, slip - 0.13) // la cima de la curva de la 2.7 está en ~0,11 rad
   let target = OPT + Math.min(52, abuse * 150)
   if (braking) target += 7
   if (handbrake && rear) target += 16
@@ -52,20 +64,22 @@ export function stepCompound(wheel, dt, { slipRad, speed, surfaceId, braking, ha
 }
 
 /** grip plano, cima más baja y caída más fuerte según cómo esté la goma. */
+/** @param {Rubber} wheel */
 export function compoundMods(wheel) {
   if (!COMPOUND.enabled) return { grip: 1, peakScale: 1, falloffAdd: 0, id: 'ok' }
   let g = 1
-  if (wheel.temp < 66) g *= 0.88 + 0.12 * (wheel.temp / 66)
-  else if (wheel.temp > 110) g *= Math.max(0.76, 1 - (wheel.temp - 110) / 190)
-  g *= 1 - wheel.wear * 0.34
+  if (wheel.temp < 66) g *= 0.94 + 0.06 * (wheel.temp / 66)
+  else if (wheel.temp > 110) g *= Math.max(0.86, 1 - (wheel.temp - 110) / 260)
+  g *= 1 - wheel.wear * 0.22
   return {
-    grip: Math.max(0.58, g),
-    peakScale: Math.max(0.6, 1 - wheel.wear * 0.38),
-    falloffAdd: wheel.wear * 0.3,
+    grip: Math.max(0.8, g),
+    peakScale: Math.max(0.8, 1 - wheel.wear * 0.2),
+    falloffAdd: wheel.wear * 0.12,
     id: compoundId(wheel),
   }
 }
 
+/** @param {Rubber} wheel */
 export function compoundId(wheel) {
   if (wheel.wear >= 0.75) return 'dead'
   if (wheel.wear >= 0.4) return 'worn'
@@ -87,6 +101,7 @@ const NAMES = {
 }
 
 /** La que manda es la trasera más gastada: es la que suelta el culo. */
+/** @param {Rubber[]} wheels */
 export function compoundReadout(wheels) {
   const a = wheels[2]
   const b = wheels[3]

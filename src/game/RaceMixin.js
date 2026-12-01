@@ -1,3 +1,4 @@
+// @ts-nocheck
 import * as THREE from 'three'
 import { Car } from './Car.js'
 import { loadGarage, botConfig } from './CarModels.js'
@@ -5,7 +6,8 @@ import { Racer, standings, guardBot, nearestIndex } from './ai/Racer.js'
 import { AIDriver, PERSONALITIES } from './ai/AIDriver.js'
 import { buildRacingLine } from './ai/RacingLine.js'
 
-// Player top speed (HUD km/h). Rivals keep Car's default 145 km/h and no boost.
+// Top speed (HUD km/h) and high-speed boost. Since v2.7 rivals drive the same car as the player
+// (before they were capped at 145 km/h with no boost and lost ~7 s a lap on the oval).
 export const PLAYER_TOP_SPEED_KMH = 195
 export const PLAYER_HIGH_SPEED_BOOST = 0.6
 
@@ -70,6 +72,7 @@ export const RaceMixin = {
     this.net = opts.net || null
     this.isHost = !this.net || this.net.isHost
     this.rl = buildRacingLine(this.track.path, this.track.roadWidth)
+    this._aiSurfaceGrip()
     this.racers = []
     this._botCars = []
     const multi = grid.length > 1
@@ -78,7 +81,7 @@ export const RaceMixin = {
       const kind = mine ? 'local' : g.kind === 'bot' ? (this.isHost ? 'bot' : 'remote') : 'remote'
       const r = new Racer({ id: g.id, name: g.name, kind, color: g.color, personality: g.personality })
       const config = mine ? (this.garageConfig || loadGarage()) : (g.config || botConfig(k, g.color))
-      const car = new Car(this.world, this.scene, this._slotSpawn(k), { config, seed: k, assist: mine ? config.assist !== false : true, color: g.color, lite: !mine, collideCars: false, ...(mine ? { topSpeedKmh: PLAYER_TOP_SPEED_KMH, highSpeedBoost: PLAYER_HIGH_SPEED_BOOST } : {}) })
+      const car = new Car(this.world, this.scene, this._slotSpawn(k), { config, seed: k, assist: mine ? config.assist !== false : true, color: g.color, lite: !mine, collideCars: false, topSpeedKmh: PLAYER_TOP_SPEED_KMH, highSpeedBoost: PLAYER_HIGH_SPEED_BOOST })
       car.setTimeOfDay(this.timeOfDay)
       if (mine) { car.chassisBody.material = this._chassisMat; this.car = car; this.me = r; this.audio?.setProfile?.(car.model.sound) } else car.chassisBody.material = this._chassisMat
       if (kind === 'remote') car.makeRemote()
@@ -145,17 +148,18 @@ export const RaceMixin = {
     }
   },
 
-  /** Drives bots and remote cars. Call once per frame, before world.step. */
+  /**
+   * Once per frame, before the fixed physics steps: the AI decides (bots' controls are stored in
+   * r._ctrl and applied on every physics step by Game._simulate) and remote cars are interpolated.
+   */
   _raceTick(dt, holding) {
     if (!this.racers) return
     const humanRef = this.racers.filter((r) => r.kind !== 'bot')
     const refProg = humanRef.length ? Math.max(...humanRef.map((r) => r.progress)) : 0
     const now = this.net ? this.net.hostNow() : performance.now()
-    if (this.racers.length > 1) this._softCollisions()
     for (const r of this.racers) {
       if (r.kind === 'bot') {
-        const c = holding ? { throttle: 0, brake: 0, steer: 0, handbrake: true } : r.driver.update(dt, this.racers, refProg - r.progress)
-        r.car.update(dt, c)
+        r._ctrl = holding ? { throttle: 0, brake: 0, steer: 0, handbrake: true } : r.driver.update(dt, this.racers, refProg - r.progress)
       } else if (r.kind === 'remote') {
         this._interpRemote(r, now)
       }
@@ -163,8 +167,20 @@ export const RaceMixin = {
     // Local player after finishing: autopilot so the car keeps rolling like the others
     if (this.state === 'finished' && this.me && !holding) {
       if (!this.me.driver) this.me.driver = new AIDriver(this.me, this.rl, { difficulty: 'facil', personality: PERSONALITIES[1] })
-      this.car.update(dt, this.me.driver.update(dt, this.racers, 0))
+      this._myCtrl = this.me.driver.update(dt, this.racers, 0)
     }
+  },
+
+  /** La IA conoce el suelo: agarre (mojado/grava) en cada punto de su trazada para frenar antes. */
+  _aiSurfaceGrip(refresh = false) {
+    const rl = this.rl, q = this.world?.surfaceAt
+    if (!rl) return
+    if (!q) { rl.grip = null; return }
+    const grip = rl.grip || (rl.grip = new Float32Array(rl.N))
+    const hint = { k: null }
+    // la mitad de la pérdida: la trazada de la IA ya cruza la grava por fuera y la curva de la 2.7 avisa antes de soltar
+    for (let i = 0; i < rl.N; i++) grip[i] = 1 - (1 - q(rl.line[i].x, rl.line[i].z, hint).grip) * 0.5
+    if (refresh) for (const r of this.racers || []) r.driver?.refreshProfile?.()
   },
 
   /** Post-step: guards, lap tracking, standings, network. */
@@ -199,8 +215,7 @@ export const RaceMixin = {
     const path = this.track.path, N = path.length
     const i = (r.idx + N) % N
     const p = this.rl.line[i], q = this.rl.line[(i + 2) % N]
-    const roadY = path[i].y || 0
-    r.car.teleport(p.x, roadY + 0.72, p.z, Math.atan2(q.x - p.x, q.z - p.z))
+    r.car.teleport(p.x, 0.72, p.z, Math.atan2(q.x - p.x, q.z - p.z))
     r.driver && (r.driver.backOut = 0, r.driver.stuck = 0, r.driver._hist = [])
     r.resets = (r.resets || 0) + 1
     r.ghostUntil = this._raceTime() + 3

@@ -13,6 +13,10 @@ const url = `http://127.0.0.1:${PORT}/CochesAI-web/${q}`
 const browser = await chromium.launch({ args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--autoplay-policy=no-user-gesture-required'] })
 const open = async (name) => {
   const ctx = await browser.newContext({ viewport: { width: 640, height: 400 } })
+  // La prueba mide la red, no los gráficos: calidad baja para que dos páginas con swiftshader
+  // no hundan los fotogramas (la 2.7 simula como mucho 50 ms por fotograma: si el equipo no
+  // llega, la carrera va a cámara lenta en vez de dar saltos).
+  await ctx.addInitScript(() => localStorage.setItem('cochesai-quality', 'baja'))
   const page = await ctx.newPage()
   page.on('pageerror', (e) => console.log(name, 'pageerror', e.message))
   await page.goto(url, { waitUntil: 'domcontentloaded' })
@@ -50,12 +54,25 @@ const sA = await A.evaluate(() => window.__COCHES__.raceStartedHost)
 const sB = await B.evaluate(() => window.__COCHES__.raceStartedHost)
 const off = await B.evaluate(() => ({ off: window.__COCHES_APP__.net.clockOffset, rtt: window.__COCHES_APP__.net.rtt }))
 console.log(`salida: diferencia ${Math.abs(sA - sB).toFixed(0)} ms (rtt ${off.rtt?.toFixed(1)} ms)`)
-if (Math.abs(sA - sB) > 200) fail('salida no sincronizada')
+// Cada página detecta el «¡YA!» en su primer fotograma tras la hora acordada, así que la diferencia
+// puede ser de hasta un fotograma (con swiftshader y dos páginas, 300-400 ms). Tolerancia: 200 ms + el
+// fotograma más lento medido ahora en cualquiera de las dos. Un desfase real de segundos sigue fallando.
+const frameMs = (p) => p.evaluate(() => new Promise((res) => { let n = 0; const t0 = performance.now(); const f = () => { if (++n >= 6) res((performance.now() - t0) / n); else requestAnimationFrame(f) }; requestAnimationFrame(f) }))
+const fr = Math.max(await frameMs(A), await frameMs(B))
+console.log(`fotograma ${fr.toFixed(0)} ms → tolerancia ${(200 + fr).toFixed(0)} ms`)
+if (Math.abs(sA - sB) > 200 + fr) fail('salida no sincronizada')
 const grid = await A.evaluate(() => window.__COCHES__.racers.map((r) => `${r.name}:${r.kind}`))
 const gridB = await B.evaluate(() => window.__COCHES__.racers.map((r) => `${r.name}:${r.kind}`))
 console.log('parrilla A', grid.join(', '), '| B', gridB.join(', '))
 if (grid.length !== 4 || gridB.length !== 4) fail('parrilla debe tener 2 humanos + 2 bots')
-await A.waitForTimeout(8000)
+// En la 2.7 raceStartedHost se fija al «¡YA!» (fin de la cuenta atrás). Se espera a que los dos
+// coches locales hayan avanzado (máx. 60 s) en vez de un tiempo fijo: en la CI lenta la carrera
+// corre a cámara lenta.
+const t0 = Date.now()
+await Promise.all([[A, 'Ana'], [B, 'Beto']].map(([p, who]) => p.waitForFunction((who) => (window.__COCHES__.racers.find((x) => x.name === who)?.progress || 0) >= 8, who, { timeout: 60000 }).catch(() => {})))
+await A.waitForTimeout(1500)
+const simRate = await A.evaluate(() => window.__COCHES__._raceTime?.())
+console.log(`avance tras ${((Date.now() - t0) / 1000).toFixed(1)} s reales (tiempo de carrera ${simRate?.toFixed?.(1)} s)`)
 // Each side sees the other's car where the other really is (≤ ~latency·speed + interpolation)
 const pose = (p, who) => p.evaluate((who) => { const g = window.__COCHES__; const r = g.racers.find((x) => x.name === who); const b = r.car.chassisBody.position; return { x: b.x, z: b.z, kind: r.kind, buf: r.buf.length, kmh: r.car.speedKmh, prog: r.progress } }, who)
 const [aSelf, bSeesA, bSelf, aSeesB] = await Promise.all([pose(A, 'Ana'), pose(B, 'Ana'), pose(B, 'Beto'), pose(A, 'Beto')])
@@ -69,12 +86,13 @@ const [oA, oB] = await Promise.all([order(A), order(B)])
 console.log('clasificación A:', oA.join(' > '), '| B:', oB.join(' > '))
 const human = (o) => o.filter((n) => n === 'Ana' || n === 'Beto').join('>')
 if (human(oA) !== human(oB)) console.log('  (aviso: orden de humanos distinto en este instante, se comprueba al final)')
-await Promise.all([A, B].map((p) => p.waitForFunction(() => window.__COCHES__.lastResults, null, { timeout: 150000 })))
+await Promise.all([A, B].map((p) => p.waitForFunction(() => window.__COCHES__.lastResults, null, { timeout: 420000 })))
 const rA = await A.evaluate(() => window.__COCHES__.lastResults.map((r) => `${r.place}.${r.name}`).join(' '))
 const rB = await B.evaluate(() => window.__COCHES__.lastResults.map((r) => `${r.place}.${r.name}`).join(' '))
 console.log('resultados A:', rA, '| B:', rB)
 if (rA !== rB) fail('resultados distintos')
-await A.screenshot({ path: '/workspace/cochesai-mp-anfitrion.png' })
-await B.screenshot({ path: '/workspace/cochesai-mp-invitado.png' })
+// Capturas en la raíz del repo (las recoge el paso «Guardar capturas» de la CI); /workspace no existe en el runner
+await A.screenshot({ path: 'cochesai-mp-anfitrion.png' })
+await B.screenshot({ path: 'cochesai-mp-invitado.png' })
 await browser.close(); server.close()
 console.log(process.exitCode ? 'MULTIPLAYER FAILED' : 'MULTIPLAYER PASSED')

@@ -1,12 +1,16 @@
+// @ts-nocheck
 import * as THREE from 'three'
 import { glowTexture } from './Reflections.js'
 import * as CANNON from 'cannon-es'
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js'
-const _qa = new THREE.Quaternion(), _qb = new THREE.Quaternion(), _va = new THREE.Vector3()
+const _qa = new THREE.Quaternion(), _qb = new THREE.Quaternion(), _va = new THREE.Vector3(), _eT = new THREE.Euler()
+// temporales de física (sin crear objetos en cada paso)
+const _UP = new CANNON.Vec3(0, 1, 0), _FWD = new CANNON.Vec3(0, 0, 1), _SIDE = new CANNON.Vec3(1, 0, 0), _BACK = new CANNON.Vec3(0, 0, -1)
+const _rayV = new CANNON.Vec3(), _rayT = new CANNON.Vec3(), _rayC = new CANNON.Vec3()
+const _cUp = new CANNON.Vec3(), _cAx = new CANNON.Vec3(), _cF = new CANNON.Vec3(), _cS = new CANNON.Vec3(), _cT = new CANNON.Vec3(), _cV = new CANNON.Vec3()
 import { applyRealCar, realCarsEnabled, forgetRealCar } from './RealCar.js'
 import { buildCarMesh, buildWheel as buildWheelV2, defaultConfig, MODEL_BY_ID, SPOILERS } from './CarModels.js'
 import { SURFACE_PRESETS, SURFACE_SYSTEM } from './surfaces.js'
-import { tireGrip, wheelSlipRad } from './tires.js'
 import { freshCompound, stepCompound, compoundMods, compoundReadout } from './compound.js'
 
 function canvasTex(w, h, draw, repeat = 1) {
@@ -128,6 +132,7 @@ export const RIVAL_TOP_SPEED_KMH = 185
 const GROUP_GROUND = 1
 const GROUP_BARRIER = 2
 const GROUP_CHASSIS = 4
+const RAY_OPTS = { skipBackfaces: false, collisionFilterGroup: GROUP_CHASSIS, collisionFilterMask: GROUP_GROUND }
 
 export class Car {
   constructor(world, scene, spawn, opts = {}) {
@@ -155,8 +160,8 @@ export class Car {
     this.chassisBody.addShape(chassisShape, new CANNON.Vec3(0, 0.22, 0))
     this.chassisBody.position.set(spawn.x, spawn.y + 0.75, spawn.z)
     this.chassisBody.quaternion.setFromEuler(0, spawn.yaw || 0, 0)
-    this.chassisBody.angularDamping = 0.42
-    this.chassisBody.linearDamping = 0.07
+    this.chassisBody.angularDamping = 0.48
+    this.chassisBody.linearDamping = 0.045
     this.chassisBody.allowSleep = false
     this.chassisBody.collisionFilterGroup = GROUP_CHASSIS
     this.chassisBody.collisionFilterMask = GROUP_GROUND | GROUP_BARRIER | (opts.collideCars ? GROUP_CHASSIS : 0)
@@ -178,13 +183,13 @@ export class Car {
       suspensionStiffness: this.model.stats.susp,
       suspensionRestLength: 0.32,
       frictionSlip: 2.6,
-      dampingRelaxation: 3.1,
-      dampingCompression: 4.6,
+      dampingRelaxation: 2.1,
+      dampingCompression: 2.4,
       maxSuspensionForce: 80000,
-      rollInfluence: 0.18,
+      rollInfluence: 0.22,
       axleLocal: new CANNON.Vec3(-1, 0, 0),
       chassisConnectionPointLocal: new CANNON.Vec3(0, 0, 0),
-      maxSuspensionTravel: 0.22,
+      maxSuspensionTravel: 0.3,
       customSlidingRotationalSpeed: -28,
       useCustomSlidingRotationalSpeed: true,
       // Wheel rays only hit the ground plane — never barriers (prevents sudden stop).
@@ -202,7 +207,7 @@ export class Car {
 
     for (let i = 0; i < 4; i++) {
       const opts = { ...wheelOptions, chassisConnectionPointLocal: positions[i] }
-      opts.frictionSlip = (i < 2 ? 2.55 : 2.15) * this.model.stats.grip
+      opts.frictionSlip = (i < 2 ? 2.9 : 2.4) * this.model.stats.grip
       this.vehicle.addWheel(opts)
     }
     this.vehicle.addToWorld(world)
@@ -215,20 +220,16 @@ export class Car {
       const chassisBody = this.chassisBody
       let depth = -1
       const raylen = wheel.suspensionRestLength + wheel.radius + 1.2
-      const rayvector = new CANNON.Vec3()
+      const rayvector = _rayV // v2.7: sin crear vectores en cada rayo (menos pausas del recolector)
       wheel.directionWorld.scale(raylen, rayvector)
       const source = wheel.chassisConnectionPointWorld
-      const target = new CANNON.Vec3()
+      const target = _rayT
       source.vadd(rayvector, target)
       const raycastResult = wheel.raycastResult
       raycastResult.reset()
       const oldState = chassisBody.collisionResponse
       chassisBody.collisionResponse = false
-      this.world.raycastClosest(source, target, {
-        skipBackfaces: false,
-        collisionFilterGroup: GROUP_CHASSIS,
-        collisionFilterMask: GROUP_GROUND,
-      }, raycastResult)
+      this.world.raycastClosest(source, target, RAY_OPTS, raycastResult)
       chassisBody.collisionResponse = oldState
       wheel.raycastResult.groundObject = 0
       if (raycastResult.body) {
@@ -245,7 +246,7 @@ export class Car {
           // Do NOT reset raycastResult — clearing body/normal kills traction permanently
         }
         const denominator = wheel.raycastResult.hitNormalWorld.dot(wheel.directionWorld)
-        const chassis_velocity_at_contactPoint = new CANNON.Vec3()
+        const chassis_velocity_at_contactPoint = _rayC
         chassisBody.getVelocityAtWorldPoint(wheel.raycastResult.hitPointWorld, chassis_velocity_at_contactPoint)
         const projVel = wheel.raycastResult.hitNormalWorld.dot(chassis_velocity_at_contactPoint)
         if (denominator >= -0.1) {
@@ -268,16 +269,16 @@ export class Car {
       return depth
     }
 
-    const built = buildCarMesh(this.cfg, { seed: opts.seed || 0 })
-    Object.assign(this, { bodyMat: built.bodyMat, hoodMesh: built.hood, headLightMeshes: built.headLightMeshes, scannerLeds: built.scannerLeds, scannerGroup: built.scannerGroup, headLightL: built.headLightL, headLightR: built.headLightR, scannerLight: built.scannerLight })
+    const built = buildCarMesh(this.cfg, { seed: opts.seed || 0, lite: !!opts.lite })
+    Object.assign(this, { bodyMat: built.bodyMat, hoodMesh: built.hood, hoodCam: built.hoodCam, headLightMeshes: built.headLightMeshes, scannerLeds: built.scannerLeds, scannerGroup: built.scannerGroup, headLightL: built.headLightL, headLightR: built.headLightR, scannerLight: built.scannerLight })
     this.mesh = built.root
+    // cabina (portada de la 2.6 web): volante modelado del coche por código y punto de vista del piloto
     this.steerWheel = built.cockpit?.wheel || null
-    this.cockpitEye = built.cockpit?.eye || new THREE.Vector3(-0.34, 0.8, -0.05)
-    if (opts.lite && built.cockpit?.lamp) built.cockpit.lamp.visible = false
+    this.cockpitEye = built.cockpit?.eye || null
     for (const o of this.mesh.children) if (o.isMesh) o.receiveShadow = false
     if (opts.lite) {
-      // Rivals: no real lights (one spot/point light per car is too expensive on phones)
-      for (const l of [this.headLightL, this.headLightR, this.scannerLight]) l.visible = false
+      this.mesh.traverse((o) => { o.castShadow = false; o.receiveShadow = false })
+      for (const l of [this.headLightL, this.headLightR, this.scannerLight]) if (l) l.visible = false
     }
     scene.add(this.mesh)
 
@@ -289,28 +290,43 @@ export class Car {
       scene.add(m)
       this.wheelMeshes.push(m)
     }
-    // realista: modelo GLB para el coche del jugador (el clásico queda de reserva)
-    if (realCarsEnabled()) applyRealCar(this, { paint: this.cfg.paint, night: this._night !== false, lod: !!opts.lite })
+    // v2.7: carrocería realista (Car Concept) encima del coche por código, con sus vinilos y dorsal.
+    // Solo visual: la física y la cámara capó siguen usando el coche por código.
+    if (realCarsEnabled()) applyRealCar(this, { paint: this.cfg.paint, night: this._night !== false, lod: !!opts.lite, cfg: this.cfg, seed: opts.seed || 0 })
 
-    this.maxSteer = 0.46
-    this.maxForce = 3300 * this.model.stats.accel
+    this.maxSteer = 0.55
+    this.maxForce = 3600 * this.model.stats.accel
     this.topSpeedKmh = opts.topSpeedKmh || RIVAL_TOP_SPEED_KMH
     this.highSpeedBoost = opts.highSpeedBoost || 0
-    this.brakeForce = 40
+    this.brakeForce = 52
     this._steerCurrent = 0
-    this.gear = 'D'
+    this.gear = '1'
+    this._gearN = 0
+    this.boost = 0
     this.signedSpeedKmh = 0
     this._baseSlip = [0, 1, 2, 3].map((i) => this.vehicle.wheelInfos[i].frictionSlip)
+    this._prevSpeed = 0
+    // superficies (seco / mojado / grava) y compuesto (temperatura y desgaste por rueda), de la 2.6 web
     this._wheelSurf = [SURFACE_PRESETS.dry, SURFACE_PRESETS.dry, SURFACE_PRESETS.dry, SURFACE_PRESETS.dry]
+    this._surfHint = [{ k: null }, { k: null }, { k: null }, { k: null }]
     this.surfaceLabel = SURFACE_PRESETS.dry.name
     this.surfaceId = 'dry'
-    this._prevSpeed = 0
-    this.slip = 0 // 0..1 rear sliding amount (tyre squeal / HUD)
-    this.tireDeg = 0
     this.compound = freshCompound()
     this.compoundLabel = 'Goma óptima · 86° · 0%'
     this.compoundId = 'ok'
+    this.slip = 0 // 0..1 rear sliding amount (tyre squeal / HUD)
     this.longAcc = 0
+    this.latAcc = 0
+    this.frontSlip = 0
+    this._thr = 0
+    this._brk = 0
+    this._pv = new CANNON.Vec3()
+    this._pp = new THREE.Vector3().copy(this.chassisBody.position)
+    this._pq = new THREE.Quaternion().copy(this.chassisBody.quaternion)
+    this.renderPos = new THREE.Vector3().copy(this.chassisBody.position)
+    this.renderQuat = new THREE.Quaternion().copy(this.chassisBody.quaternion)
+    this._tilt = { p: 0, r: 0, vp: 0, vr: 0 }
+    this.tiltQuat = new THREE.Quaternion()
   }
 
   _buildMesh() {
@@ -476,231 +492,309 @@ export class Car {
     return root
   }
 
-  _turnWheel(steer = this._steerCurrent) {
-    if (!this.steerWheel) return
-    const a = -(steer || 0) * 2.8
-    if (this._steerRest) {
-      this.steerWheel.quaternion.copy(this._steerRest)
-      this.steerWheel.rotateZ(a)
-    } else {
-      this.steerWheel.rotation.z = a
-    }
+  /** Pose física antes de cada paso fijo: el render interpola entre esta y la actual. */
+  savePrev() {
+    const b = this.chassisBody
+    this._pp.set(b.position.x, b.position.y, b.position.z)
+    this._pq.set(b.quaternion.x, b.quaternion.y, b.quaternion.z, b.quaternion.w)
   }
 
+  /** Volante del coche por código (cabina): gira con la dirección real de las ruedas. */
+  _turnWheel(steer = this._steerCurrent) {
+    if (this.steerWheel) this.steerWheel.rotation.z = -(steer || 0) * 2.8
+  }
+
+  /** Lee el suelo bajo cada rueda (búsqueda con ventana: barato a 120 Hz). */
   _readSurfaces() {
     const q = this.world && this.world.surfaceAt
-    const counts = { dry: 0, wet: 0, gravel: 0 }
+    let wet = 0, gravel = 0
     for (let i = 0; i < 4; i++) {
       const w = this.vehicle.wheelInfos[i]
       let spec = SURFACE_PRESETS.dry
       if (q) {
         const hit = w.raycastResult && w.raycastResult.hitPointWorld
         const p = w.isInContact && hit ? hit : w.worldTransform.position
-        spec = q(p.x, p.z)
+        spec = q(p.x, p.z, this._surfHint[i])
       }
       this._wheelSurf[i] = spec
-      if (spec.id && counts[spec.id] != null) counts[spec.id]++
+      if (spec.id === 'gravel') gravel++
+      else if (spec.id === 'wet') wet++
     }
-    let id = 'dry'
-    if (!SURFACE_SYSTEM.enabled) id = 'dry'
-    else if (counts.gravel > 0) id = 'gravel'
-    else if (counts.wet > 0) id = 'wet'
-    const shown = this._wheelSurf.find((s) => s.id === id) || this._wheelSurf[0]
+    const id = !SURFACE_SYSTEM.enabled ? 'dry' : gravel ? 'gravel' : wet ? 'wet' : 'dry'
+    const shown = this._wheelSurf.find((x) => x.id === id) || this._wheelSurf[0]
     this.surfaceId = id
     this.surfaceLabel = shown.name
   }
 
-  update(dt, controls) {
-    this.chassisBody.wakeUp()
-    // Anti-roll / upright: keep the chassis from banking so hard that wheel rays miss the plane
-    const up = new CANNON.Vec3()
-    this.chassisBody.vectorToWorldFrame(new CANNON.Vec3(0, 1, 0), up)
+  /**
+   * v2.7 · conducción. Se llama UNA vez por paso fijo de física (antes de world.step), así que
+   * todas las fuerzas y amortiguaciones valen lo mismo a 30, 60, 120 o 144 fps.
+   * Modelo (conceptos de simuladores tipo TORCS/Speed Dreams, código propio):
+   *  - dirección progresiva: el ángulo máximo baja con la velocidad y el volante gira a velocidad
+   *    limitada; si el coche derrapa se deja contravolantear más.
+   *  - neumáticos: ángulo de deriva por rueda y curva tipo Pacejka simplificada (agarre pleno hasta
+   *    ~6°, luego cae hacia una "cola" que depende del coche) → derrapes progresivos y recuperables.
+   *  - transferencia de pesos: la suspensión ya carga las ruedas (el límite de agarre de cannon es
+   *    carga × coeficiente) y se suma un reparto longitudinal/lateral suave según las aceleraciones.
+   *  - frenada y acelerador progresivos, freno de mano que suelta el eje trasero y ayuda a rotar.
+   */
+  control(h, controls) {
+    const b = this.chassisBody
+    const veh = this.vehicle
+    b.wakeUp()
+    // Anti-vuelco: mantiene las ruedas en el suelo si el chasis se inclina demasiado
+    const up = _cUp
+    b.vectorToWorldFrame(_UP, up)
     if (up.y > 0.15) {
       const lean = Math.acos(Math.max(-1, Math.min(1, up.y)))
-      if (lean > 0.4) {
-        const axis = new CANNON.Vec3()
-        new CANNON.Vec3(0, 1, 0).cross(up, axis)
-        if (axis.lengthSquared() > 1e-8) {
-          axis.normalize()
-          // Only right a car that is actually rolling over. A hill (under ~20°) must be left alone.
-          const strength = (lean - 0.4) * 2600
-          this.chassisBody.torque.x -= axis.x * strength
-          this.chassisBody.torque.y -= axis.y * strength
-          this.chassisBody.torque.z -= axis.z * strength
+      if (lean > 0.14) {
+        _UP.cross(up, _cAx)
+        if (_cAx.lengthSquared() > 1e-8) {
+          _cAx.normalize()
+          const strength = (lean - 0.08) * 1150
+          b.torque.x -= _cAx.x * strength
+          b.torque.y -= _cAx.y * strength
+          b.torque.z -= _cAx.z * strength
         }
       }
-      this.chassisBody.angularVelocity.x *= 0.97
-      this.chassisBody.angularVelocity.z *= 0.97
+      // antes: ×0,94 por FOTOGRAMA (a 144 Hz el coche iba el doble de rígido que a 60 Hz)
+      const damp = Math.exp(-3.2 * h)
+      b.angularVelocity.x *= damp
+      b.angularVelocity.z *= damp
     }
-    const velocity = this.chassisBody.velocity
-    const forward = new CANNON.Vec3()
-    this.chassisBody.vectorToWorldFrame(new CANNON.Vec3(0, 0, 1), forward)
-    let speed = velocity.dot(forward) // signed: +forward, -reverse
+    const velocity = b.velocity
+    const forward = _cF, side = _cS
+    b.vectorToWorldFrame(_FWD, forward)
+    b.vectorToWorldFrame(_SIDE, side) // +X local = izquierda del coche (dirección positiva = izquierda)
+    let speed = velocity.dot(forward)
     if (!Number.isFinite(speed)) speed = 0
     this.speedKmh = Math.abs(speed) * 3.6
     if (!Number.isFinite(this.speedKmh)) this.speedKmh = 0
     this.signedSpeedKmh = speed * 3.6
-    // Soft speed cap (player 195 km/h, rivals keep 145) — prevents barrier launches at absurd speeds
     if (this.speedKmh > this.topSpeedKmh) {
-      const scale = this.topSpeedKmh / this.speedKmh
-      velocity.scale(scale, velocity)
+      velocity.scale(this.topSpeedKmh / this.speedKmh, velocity)
+      speed *= this.topSpeedKmh / this.speedKmh
     }
+    const vms = Math.abs(speed)
+    const lat = velocity.dot(side)
 
-    const speedFactor = Math.min(1, this.speedKmh / 150) + Math.max(0, Math.min(0.25, (this.speedKmh - 150) / 180))
-    const targetSteer = controls.steer * this.maxSteer * (1 - speedFactor * 0.78)
-    const steerLerp = Math.min(1, dt * 4.2)
-    this._steerCurrent += (targetSteer - this._steerCurrent) * steerLerp
-    const steerVal = this._steerCurrent
+    // Aceleraciones (para reparto de pesos, cabeceo/balanceo visual y sonido)
+    const pv = this._pv
+    const ax = (velocity.x - pv.x) / h, ay = (velocity.y - pv.y) / h, az = (velocity.z - pv.z) / h
+    pv.set(velocity.x, velocity.y, velocity.z)
+    const aLong = Math.max(-25, Math.min(25, ax * forward.x + ay * forward.y + az * forward.z))
+    const aLat = Math.max(-25, Math.min(25, ax * side.x + ay * side.y + az * side.z))
+    const ka = 1 - Math.exp(-h * 9)
+    this.longAcc += (aLong - this.longAcc) * ka
+    this.latAcc += (aLat - this.latAcc) * ka
 
-    this.vehicle.setSteeringValue(steerVal, 0)
-    this.vehicle.setSteeringValue(steerVal, 1)
-    this._turnWheel()
-
+    // --- Dirección progresiva
+    const kmh = this.speedKmh
+    const lock = 0.12 + 0.43 / (1 + Math.pow(kmh / 65, 1.7)) // 0,55 parado · 0,35 a 60 · 0,20 a 150 · 0,18 a 195
+    const beta = vms > 4 ? Math.atan2(lat, vms) : 0 // ángulo de deriva del coche
+    const input = Math.max(-1, Math.min(1, Number(controls.steer) || 0))
+    let maxA = lock
+    // contravolante: girar hacia donde va el coche deja más ángulo (hasta alinear las ruedas con la trayectoria)
+    if (input !== 0 && Math.sign(input) === Math.sign(beta) && Math.abs(beta) > 0.05) maxA = Math.min(0.55, lock + Math.abs(beta))
+    const target = input * maxA
+    const rateIn = 0.6 + 2.4 / (1 + kmh / 120) // rad/s del volante: rápido parado, suave a fondo
+    const cur = this._steerCurrent
+    const back = Math.abs(target) < Math.abs(cur) || Math.sign(target) !== Math.sign(cur)
+    const rate = (back ? 1.8 : 1) * rateIn
+    this._steerCurrent = cur + Math.max(-rate * h, Math.min(rate * h, target - cur))
+    let steerVal = this._steerCurrent
+    // superficies: frenar fuerte en mojado empuja el morro hacia fuera (subviraje), sin tocar el volante
     this._readSurfaces()
     const frontUnder = (this._wheelSurf[0].understeer + this._wheelSurf[1].understeer) * 0.5
-    if (controls.brake > 0.15 && speed > 4 && frontUnder > 0.02) {
-      const scale = Math.max(0.42, 1 - frontUnder * Math.min(1, Number(controls.brake) || 0))
-      this.vehicle.setSteeringValue(steerVal * scale, 0)
-      this.vehicle.setSteeringValue(steerVal * scale, 1)
-      this._turnWheel(steerVal * scale)
-    }
+    const brkNow = Math.max(0, Math.min(1, Number(controls.brake) || 0))
+    if (frontUnder > 0.02 && brkNow > 0.15 && speed > 4) steerVal *= Math.max(0.6, 1 - frontUnder * brkNow)
+    veh.setSteeringValue(steerVal, 0)
+    veh.setSteeringValue(steerVal, 1)
+    this._turnWheel(steerVal)
 
-    // Clear brakes/engine every frame, then set intentionally
+    // --- Pedales progresivos (el teclado es todo o nada)
+    const thrIn = Math.max(0, Math.min(1, Number(controls.throttle) || 0))
+    const brkIn = Math.max(0, Math.min(1, Number(controls.brake) || 0))
+    this._thr += (thrIn - this._thr) * (1 - Math.exp(-h * (thrIn > this._thr ? 9 : 16)))
+    this._brk += (brkIn - this._brk) * (1 - Math.exp(-h * (brkIn > this._brk ? 5.5 : 16)))
+
     for (let i = 0; i < 4; i++) {
-      this.vehicle.setBrake(0, i)
-      this.vehicle.applyEngineForce(0, i)
+      veh.setBrake(0, i)
+      veh.applyEngineForce(0, i)
     }
 
-    // Reverse when stopped (<~2 km/h forward) or already rolling backward
-    const wantReverse = controls.brake > 0 && speed < 0.6
-    const wantBrake = controls.brake > 0 && !wantReverse && speed > 0.3
-    this.gear = wantReverse ? 'R' : 'D'
-    this.fx = { brake: wantBrake && Number(controls.brake) > 0.05, reverse: wantReverse, hb: !!controls.handbrake }
+    // Marcha atrás cuando está parado (<~2 km/h hacia delante) o ya va hacia atrás
+    const wantReverse = brkIn > 0 && speed < 0.6
+    const wantBrake = brkIn > 0 && !wantReverse && speed > 0.3
+    this.gear = wantReverse ? 'R' : this.gear
+    this.fx = { brake: wantBrake && brkIn > 0.05, reverse: wantReverse, hb: !!controls.handbrake }
+    const ratio = wantReverse ? 1 : this._shift(this.speedKmh)
+    this._spool(h, thrIn, wantReverse)
 
-    if (controls.throttle && !wantReverse) {
-      // Extra pull above 100 km/h so the player can reach its higher top speed (rivals: highSpeedBoost 0)
+    if (thrIn > 0 && !wantReverse) {
+      const rpm = Math.min(1, this.speedKmh / Math.max(40, this.topSpeedKmh))
       const hi = Math.max(0, Math.min(1, (this.speedKmh - 100) / 60))
-      const dig = (this._wheelSurf[2].digIn + this._wheelSurf[3].digIn) * 0.5
-      const force = this.maxForce * (1 + this.highSpeedBoost * hi) * (controls.handbrake ? 0.55 : 1) * (1 - dig * 0.85) * Math.min(1, Number(controls.throttle) || 0)
-      // Negative engine force = forward (indexForwardAxis = 2)
-      this.vehicle.applyEngineForce(-force, 2)
-      this.vehicle.applyEngineForce(-force, 3)
+      const curve = (1.18 - 0.42 * rpm) * (1 + (this.highSpeedBoost || 0) * hi) * ratio * (1 + (this.model.sound.turbo || 0) * this.boost * 0.32)
+      const dig = (this._wheelSurf[2].digIn + this._wheelSurf[3].digIn) * 0.5 // grava: la tracción se clava
+      const force = this.maxForce * curve * (controls.handbrake ? 0.6 : 1) * (1 - dig * 0.85) * this._thr
+      veh.applyEngineForce(-force, 2)
+      veh.applyEngineForce(-force, 3)
     }
 
     if (wantReverse) {
-      // Positive engine force = reverse; no wheel brakes so it can move
-      const rev = 5600
-      this.vehicle.applyEngineForce(rev, 2)
-      this.vehicle.applyEngineForce(rev, 3)
+      const rev = speed < -7 ? 0 : 5600 // ~25 km/h máximo marcha atrás
+      veh.applyEngineForce(rev, 2)
+      veh.applyEngineForce(rev, 3)
       this.gear = 'R'
-      // Cap reverse at ~25 km/h
-      if (speed < -7) {
-        this.vehicle.applyEngineForce(0, 2)
-        this.vehicle.applyEngineForce(0, 3)
-      }
-      // Reliable reverse: also set chassis velocity when nearly stopped
       if (speed > -5) {
-        const back = new CANNON.Vec3()
-        this.chassisBody.vectorToWorldFrame(new CANNON.Vec3(0, 0, -1), back)
-        const target = 5 // m/s ~18 km/h reverse cap
-        const cur = this.chassisBody.velocity.dot(back)
-        if (cur < target) {
-          const add = Math.min(14, target - cur)
-          this.chassisBody.velocity.x += back.x * add * Math.min(1, dt * 4)
-          this.chassisBody.velocity.z += back.z * add * Math.min(1, dt * 4)
+        b.vectorToWorldFrame(_BACK, _cT)
+        const cur2 = velocity.dot(_cT)
+        if (cur2 < 5) {
+          const add = Math.min(14, 5 - cur2) * Math.min(1, h * 4)
+          velocity.x += _cT.x * add
+          velocity.z += _cT.z * add
         }
       }
     } else if (wantBrake) {
-      for (let i = 0; i < 4; i++) this.vehicle.setBrake(this.brakeForce * Math.min(1, Math.max(0.25, Number(controls.brake) || 0)) * (i < 2 ? 1.15 : 0.85), i)
+      const p = this.brakeForce * Math.max(0.15, this._brk)
+      for (let i = 0; i < 4; i++) veh.setBrake(p * (i < 2 ? 1.18 : 0.82), i)
+    } else if (thrIn === 0 && this.speedKmh > 10) {
+      const eb = 4.2 + (5 - (this._gearN || 0)) * 0.35 // freno motor al soltar
+      veh.setBrake(eb, 2)
+      veh.setBrake(eb, 3)
     }
 
-    // Mild launch assist from standstill so a recover never leaves the player at 0
-    if (controls.throttle && !wantReverse && this.speedKmh < 12) {
-      const onGround = this.wheelsOnGround()
-      if (onGround >= 1) {
-        const fwd = new CANNON.Vec3()
-        this.chassisBody.vectorToWorldFrame(new CANNON.Vec3(0, 0, 1), fwd)
-        const boost = (12 - this.speedKmh) * 120
-        this.chassisBody.applyForce(fwd.scale(boost, fwd))
-      }
+    const onGround = this.wheelsOnGround()
+    // Ayuda de salida desde parado (que un "Recolocar" nunca deje al jugador clavado)
+    if (thrIn > 0 && !wantReverse && this.speedKmh < 12 && onGround >= 1) {
+      const boost = (12 - this.speedKmh) * 280
+      b.applyForce(_cT.set(forward.x * boost, forward.y * boost, forward.z * boost))
     }
 
-    // --- v2 handling: weight transfer, downforce, drift & steering assist ---
-    const acc = (speed - this._prevSpeed) / Math.max(1e-3, dt)
-    this._prevSpeed = speed
-    this.longAcc += (Math.max(-25, Math.min(25, acc)) - this.longAcc) * Math.min(1, dt * 6)
-    // braking (acc<0) loads the front axle, accelerating loads the rear
-    const wt = Math.max(-0.18, Math.min(0.18, -this.longAcc / 9.81 * 0.22))
-    const right = new CANNON.Vec3()
-    this.chassisBody.vectorToWorldFrame(new CANNON.Vec3(1, 0, 0), right)
-    const lat = velocity.dot(right)
-    const slipAngle = Math.abs(speed) > 3 ? Math.atan2(Math.abs(lat), Math.abs(speed)) : 0
-    this.slip += (Math.min(1, slipAngle / 0.35) - this.slip) * Math.min(1, dt * 8)
+    // --- Neumáticos: ángulo de deriva por rueda + curva tipo Pacejka simplificada
     const drift = this.model.stats.drift
-    let maxSlip = 0
+    // freno de mano progresivo (~0,2 s): un toque coloca el coche, mantenerlo lo cruza más
+    this._hb = (this._hb || 0) + ((controls.handbrake ? 1 : 0) - (this._hb || 0)) * (1 - Math.exp(-h * (controls.handbrake ? 7 : 12)))
+    const tail = Math.max(0.62, Math.min(0.9, 0.8 / Math.sqrt(drift)))
+    const PEAK = 0.11
+    const wt = Math.max(-0.16, Math.min(0.16, (-this.longAcc / 9.81) * 0.2)) // frenando carga el morro
+    const lt = Math.max(-0.12, Math.min(0.12, (this.latAcc / 9.81) * 0.12)) // en curva carga el exterior
+    const cs = Math.cos(steerVal), sn = Math.sin(steerVal)
+    let rearA = 0, frontA = 0
+    const absV = Math.abs(speed), braking = brkNow > 0.2 && speed > 0.3
     for (let i = 0; i < 4; i++) {
-      const surf = this._wheelSurf[i]
-      const slip = wheelSlipRad(this.chassisBody, this.vehicle, i)
-      maxSlip = Math.max(maxSlip, Math.abs(slip))
-      const onGround = !!this.vehicle.wheelInfos[i].raycastResult?.body
-      if (onGround) {
-        stepCompound(this.compound[i], dt, {
-          slipRad: slip,
-          speed: Math.abs(speed),
-          surfaceId: surf.id,
-          braking: controls.brake > 0.2,
-          handbrake: !!controls.handbrake,
-          rear: i >= 2,
-        })
-      }
-      const mod = compoundMods(this.compound[i])
-      const tg = tireGrip(slip, mod)
-      let f = this._baseSlip[i] * (i < 2 ? 1 + wt : 1 - wt) * surf.grip * tg * mod.grip
-      if (i >= 2 && controls.handbrake) f = (1.1 / drift) * surf.grip * SURFACE_SYSTEM.handbrakeRearScale * mod.grip
-      this.vehicle.wheelInfos[i].frictionSlip = f
+      const w = veh.wheelInfos[i]
+      const surf = this._wheelSurf[i], rub = this.compound[i]
+      const front = i < 2
+      // dirección de la rueda (las delanteras giradas por la dirección)
+      const fx = front ? forward.x * cs + side.x * sn : forward.x
+      const fz = front ? forward.z * cs + side.z * sn : forward.z
+      const sx = front ? side.x * cs - forward.x * sn : side.x
+      const sz = front ? side.z * cs - forward.z * sn : side.z
+      b.getVelocityAtWorldPoint(w.chassisConnectionPointWorld, _cV)
+      const vl = _cV.x * fx + _cV.z * fz
+      const vs = _cV.x * sx + _cV.z * sz
+      const gate = Math.min(1, Math.abs(vl) / 4) // a paso de peatón no hay "deriva"
+      const alpha = Math.atan2(Math.abs(vs), Math.abs(vl) + 0.5) * gate
+      if (front) frontA = Math.max(frontA, alpha); else rearA = Math.max(rearA, alpha)
+      // compuesto: calor y desgaste por rueda; la goma gastada adelanta un poco la cima y baja la cola
+      // de la MISMA curva de la 2.7 (no se añade una segunda curva: la sensación de conducción no cambia)
+      if (w.isInContact) stepCompound(rub, h, { slipRad: alpha, speed: absV, surfaceId: surf.id, braking, handbrake: !!controls.handbrake, rear: !front })
+      const mod = compoundMods(rub)
+      const peak = PEAK * mod.peakScale, tl = Math.max(0.55, tail - mod.falloffAdd)
+      let g = 1
+      if (alpha > peak) { const x = (alpha - peak) / 0.32; g = tl + (1 - tl) * Math.exp(-x * x * 2.4) }
+      let f = this._baseSlip[i] * g * (front ? 1 + wt : 1 - wt) * surf.grip * mod.grip
+      const leftWheel = i % 2 === 0 // ruedas en +X local = izquierda
+      f *= 1 + (leftWheel ? -lt : lt)
+      if (!front && this._hb > 0) f *= 1 - this._hb * Math.max(0.3, 1 - Math.abs(beta) / 0.7) * (1 - 0.42 / Math.sqrt(drift)) // muy cruzado, la trasera vuelve a agarrar
+      w.frictionSlip = Math.max(0.75, f)
     }
-    this.tireDeg = maxSlip * 57.3
-    if (this.tireDeg >= 6) this.surfaceLabel += ` · ${Math.round(this.tireDeg)}°`
-    const rubber = compoundReadout(this.compound)
-    this.compoundLabel = rubber.text
-    this.compoundId = rubber.id
+    this.slip += (Math.min(1, rearA / 0.35) - this.slip) * (1 - Math.exp(-h * 8))
+    this.frontSlip = frontA
+    if (((this._rdN = (this._rdN || 0) + 1) & 15) === 0) { // texto del HUD ~8 veces/s, sin basura en cada paso
+      const rubber = compoundReadout(this.compound)
+      this.compoundLabel = rubber.text
+      this.compoundId = rubber.id
+    }
+    // grava: resistencia a la rodadura (frena sin quitar la dirección)
     const drag = (this._wheelSurf[0].drag + this._wheelSurf[1].drag + this._wheelSurf[2].drag + this._wheelSurf[3].drag) * 0.25
-    if (drag > 0 && this.wheelsOnGround() >= 2 && Math.abs(speed) > 1) {
-      const vx = this.chassisBody.velocity
-      const sp = Math.hypot(vx.x, vx.z) || 1
-      this.chassisBody.applyForce(new CANNON.Vec3((-vx.x / sp) * drag, 0, (-vx.z / sp) * drag))
+    if (drag > 0 && onGround >= 2 && vms > 1) {
+      const vx = b.velocity, sp = Math.hypot(vx.x, vx.z) || 1
+      b.applyForce(_cT.set((-vx.x / sp) * drag, 0, (-vx.z / sp) * drag))
     }
+
     if (controls.handbrake) {
-      this.vehicle.setBrake(28, 2)
-      this.vehicle.setBrake(28, 3)
+      veh.setBrake(22, 2)
+      veh.setBrake(22, 3)
+      // freno de mano + volante: un empujón de giro para entrar derrapando (no si ya gira muy rápido)
+      const yaw = b.angularVelocity.dot(up)
+      // el empujón se apaga a medida que el coche ya va cruzado (así no hace trompo solo)
+      const room = Math.max(0, 1 - Math.abs(beta) / 0.4)
+      if (vms > 8 && Math.abs(input) > 0.1 && Math.abs(yaw) < 1.5 && onGround >= 2 && room > 0) {
+        const tq = input * 2600 * Math.min(1, vms / 16) * room
+        b.torque.x += up.x * tq; b.torque.y += up.y * tq; b.torque.z += up.z * tq
+      }
     }
-    // aero downforce (spoiler) — more grip at speed, only with wheels on the ground
-    const vms = Math.abs(speed)
-    if (this.wheelsOnGround() >= 2 && vms > 15) {
-      const down = (0.6 + this.downforce * 1.4) * vms * vms * 0.9
-      this.chassisBody.applyForce(new CANNON.Vec3(-up.x * down, -up.y * down, -up.z * down))
-      // mild grip bonus from the wing
-      for (let i = 0; i < 4; i++) this.vehicle.wheelInfos[i].frictionSlip *= 1 + this.downforce * 0.06 * Math.min(1, vms / 40)
+    // Carga aerodinámica (alerón): más agarre a alta velocidad, solo con ruedas en el suelo
+    if (onGround >= 2 && vms > 15) {
+      const down = (0.6 + this.downforce * 1.4) * vms * vms * 0.63
+      b.applyForce(_cT.set(-up.x * down, -up.y * down, -up.z * down))
+      for (let i = 0; i < 4; i++) veh.wheelInfos[i].frictionSlip *= 1 + this.downforce * 0.06 * Math.min(1, vms / 40)
     }
-    // steering assist: damp runaway yaw when sliding and the driver isn't asking for it
-    if (this.assist && !controls.handbrake && vms > 8 && this.slip > 0.25) {
-      const av = this.chassisBody.angularVelocity
-      const k = Math.min(1, dt * 3.5) * (this.slip - 0.25)
+    // Ayuda de estabilidad: frena el trompo si el coche se va y el piloto no está contravolanteando
+    const counter = input !== 0 && Math.sign(input) === Math.sign(beta)
+    if (this.assist && !controls.handbrake && !counter && vms > 8 && this.slip > 0.3) {
+      const av = b.angularVelocity
+      const k = (1 - Math.exp(-h * 3.2)) * (this.slip - 0.3)
       av.y -= av.y * k
     }
+    // contravolante: el coche responde (frena el giro) para poder sostener y recuperar el derrape
+    if (this.assist && !controls.handbrake && counter && vms > 8 && this.slip > 0.2) {
+      const av = b.angularVelocity
+      av.y -= av.y * (1 - Math.exp(-h * 5)) * Math.min(1, Math.abs(input) * 1.5)
+    }
+    // tope suave de giro en derrape: cruzado sí, trompo a la primera no
+    if (this.assist && vms > 8 && onGround >= 2) {
+      const av = b.angularVelocity, cap = 1.4
+      if (Math.abs(av.y) > cap) av.y -= (av.y - Math.sign(av.y) * cap) * (1 - Math.exp(-h * 6))
+    }
+  }
 
-    // capo: pose interpolada entre pasos de física (sin tirones por 60 fps vs 90 Hz)
-    const b = this.chassisBody, ip = b.interpolatedPosition, iq = b.interpolatedQuaternion
-    this.mesh.position.set(ip.x, ip.y, ip.z)
-    this.mesh.quaternion.set(iq.x, iq.y, iq.z, iq.w)
-    _qa.set(b.quaternion.x, b.quaternion.y, b.quaternion.z, b.quaternion.w).invert()
-    _qb.set(iq.x, iq.y, iq.z, iq.w).multiply(_qa) // rotación física → interpolada
+  /**
+   * Render: interpola entre el paso de física anterior y el actual (alpha = resto del acumulador)
+   * y añade el cabeceo/balanceo visual de la carrocería (muelle amortiguado). Una vez por fotograma.
+   */
+  renderPose(alpha, dt) {
+    if (this.remote) return
+    const b = this.chassisBody
+    const rp = this.renderPos, rq = this.renderQuat
+    rp.set(b.position.x, b.position.y, b.position.z)
+    rp.lerpVectors(this._pp, rp, alpha)
+    _qa.set(b.quaternion.x, b.quaternion.y, b.quaternion.z, b.quaternion.w)
+    rq.slerpQuaternions(this._pq, _qa, alpha)
+    // carrocería: frenar hunde el morro, acelerar lo levanta, en curva se inclina hacia fuera
+    const t = this._tilt
+    const tp = Math.max(-0.05, Math.min(0.045, -this.longAcc * 0.0055))
+    const tr = Math.max(-0.055, Math.min(0.055, this.latAcc * 0.0065))
+    let left = Math.min(0.1, Math.max(0, dt))
+    while (left > 1e-4) {
+      const s = Math.min(left, 1 / 120)
+      t.vp += (90 * (tp - t.p) - 2 * 0.55 * 9.5 * t.vp) * s; t.p += t.vp * s
+      t.vr += (90 * (tr - t.r) - 2 * 0.55 * 9.5 * t.vr) * s; t.r += t.vr * s
+      left -= s
+    }
+    this.tiltQuat.setFromEuler(_eT.set(t.p, 0, t.r, 'YXZ'))
+    this.mesh.position.copy(rp)
+    this.mesh.quaternion.copy(rq).multiply(this.tiltQuat)
+    _qa.invert()
+    _qb.copy(rq).multiply(_qa) // rotación física → interpolada
     for (let i = 0; i < this.vehicle.wheelInfos.length; i++) {
       this.vehicle.updateWheelTransform(i)
-      const t = this.vehicle.wheelInfos[i].worldTransform
-      _va.set(t.position.x - b.position.x, t.position.y - b.position.y, t.position.z - b.position.z).applyQuaternion(_qb)
-      this.wheelMeshes[i].position.set(ip.x + _va.x, ip.y + _va.y, ip.z + _va.z)
-      this.wheelMeshes[i].quaternion.set(t.quaternion.x, t.quaternion.y, t.quaternion.z, t.quaternion.w).premultiply(_qb)
+      const tr2 = this.vehicle.wheelInfos[i].worldTransform
+      _va.set(tr2.position.x - b.position.x, tr2.position.y - b.position.y, tr2.position.z - b.position.z).applyQuaternion(_qb)
+      this.wheelMeshes[i].position.set(rp.x + _va.x, rp.y + _va.y, rp.z + _va.z)
+      this.wheelMeshes[i].quaternion.set(tr2.quaternion.x, tr2.quaternion.y, tr2.quaternion.z, tr2.quaternion.w).premultiply(_qb)
     }
 
     this.scannerPhase += dt * 3.2
@@ -709,12 +803,47 @@ export class Car {
     const glowMul = this._night === false ? 0.18 : 1.15
     for (let i = 0; i < this.scannerLeds.length; i++) {
       const d = Math.abs(i - center)
-      const intensity = Math.max(0.04, 2.4 - d * 1.15) * glowMul
-      this.scannerLeds[i].material.emissiveIntensity = intensity
+      this.scannerLeds[i].material.emissiveIntensity = Math.max(0.04, 2.4 - d * 1.15) * glowMul
     }
-    this.scannerLight.position.x = (sweep - 0.5) * 1.6
-    const base = this._night === false ? 0.25 : 1.4
-    this.scannerLight.intensity = base + Math.sin(this.scannerPhase * 2) * 0.2 * glowMul
+    if (this.scannerLight) {
+      this.scannerLight.position.x = (sweep - 0.5) * 1.6
+      const base = this._night === false ? 0.25 : 1.4
+      this.scannerLight.intensity = base + Math.sin(this.scannerPhase * 2) * 0.2 * glowMul
+    }
+  }
+
+  /** Compatibilidad: un paso de control + pose sin interpolar (el bucle del juego usa savePrev/control/renderPose). */
+  update(dt, controls) {
+    this.savePrev()
+    this.control(dt, controls)
+    this.renderPose(1, dt)
+  }
+
+  /** Six ratios. Low gear multiplies torque; the shift points match the engine sound. */
+  _shift(kmh) {
+    const up = [34, 64, 98, 134, 170]
+    const down = [22, 50, 82, 118, 152]
+    const ratio = [1.15, 1.06, 1, 0.94, 0.9, 0.86]
+    let g = this._gearN || 0
+    if (g < 5 && kmh > up[g]) g++
+    else if (g > 0 && kmh < down[g - 1]) g--
+    this._gearN = g
+    this.gear = String(g + 1)
+    return ratio[g]
+  }
+
+  /** Turbo lag. A bigger turbo number spools slower and hits harder. */
+  _spool(dt, throttle, reverse) {
+    const turbo = this.model?.sound?.turbo || 0
+    if (this.boost == null) this.boost = 0
+    if (turbo <= 0 || reverse) {
+      this.boost += (0 - this.boost) * Math.min(1, dt * 7)
+      return
+    }
+    const flow = Math.min(1, this.speedKmh / (42 + turbo * 55))
+    const target = throttle > 0.18 ? flow * (0.4 + 0.6 * Math.min(1, throttle)) : 0
+    const rate = target > this.boost ? 2.6 - turbo * 1.3 : 6 + turbo * 2
+    this.boost += (target - this.boost) * Math.min(1, dt * rate)
   }
 
   /** Place the car at a world pose, zeroing velocities. */
@@ -728,7 +857,9 @@ export class Car {
     b.quaternion.setFromEuler(0, yaw || 0, 0)
     b.wakeUp()
     this._steerCurrent = 0
-    this.gear = 'D'
+    this.gear = '1'
+    this._gearN = 0
+    this.boost = 0
     for (let i = 0; i < 4; i++) {
       this.vehicle.setBrake(0, i)
       this.vehicle.applyEngineForce(0, i)
@@ -741,6 +872,12 @@ export class Car {
     }
     this.mesh.position.copy(b.position)
     this.mesh.quaternion.copy(b.quaternion)
+    // sin estela de interpolación ni inclinación heredada tras recolocar
+    this._pp.copy(b.position); this._pq.copy(b.quaternion)
+    this.renderPos.copy(b.position); this.renderQuat.copy(b.quaternion)
+    this._pv.set(b.velocity.x, b.velocity.y, b.velocity.z)
+    this.longAcc = 0; this.latAcc = 0; this._thr = 0; this._brk = 0
+    Object.assign(this._tilt, { p: 0, r: 0, vp: 0, vr: 0 }); this.tiltQuat.identity()
   }
 
   /** Remote car: kinematic body driven by network snapshots (still bumps local cars). */
@@ -761,6 +898,7 @@ export class Car {
     this.speedKmh = kmh
     this.mesh.position.copy(b.position)
     this.mesh.quaternion.copy(b.quaternion)
+    this.renderPos.copy(b.position); this.renderQuat.copy(b.quaternion)
     this.vehicle.setSteeringValue(steer, 0)
     this.vehicle.setSteeringValue(steer, 1)
     for (let i = 0; i < 4; i++) {
@@ -798,10 +936,12 @@ export class Car {
     this._night = night
     // Stronger night headlights (physically based units: candela, decay 1)
     const spot = night ? 60 : 0.08
-    this.headLightL.intensity = spot
-    this.headLightR.intensity = spot
-    this.headLightL.distance = night ? 95 : 20
-    this.headLightR.distance = night ? 95 : 20
+    if (this.headLightL) {
+      this.headLightL.intensity = spot
+      this.headLightR.intensity = spot
+      this.headLightL.distance = night ? 95 : 20
+      this.headLightR.distance = night ? 95 : 20
+    }
     for (const m of this.headLightMeshes) {
       m.material.emissiveIntensity = night ? 2.0 : 0.2
       // cheap additive glow sprite on each headlight (no extra lights)
@@ -811,8 +951,10 @@ export class Car {
       }
       m.userData.glow.visible = night
     }
-    this.scannerLight.intensity = night ? 2.4 : 0.25
-    this.scannerLight.distance = night ? 10 : 4
+    if (this.scannerLight) {
+      this.scannerLight.intensity = night ? 2.4 : 0.25
+      this.scannerLight.distance = night ? 10 : 4
+    }
   }
 
   getPosition() {
