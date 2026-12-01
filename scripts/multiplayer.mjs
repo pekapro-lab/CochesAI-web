@@ -91,7 +91,8 @@ const rA = await A.evaluate(() => window.__COCHES__.lastResults.map((r) => `${r.
 const rB = await B.evaluate(() => window.__COCHES__.lastResults.map((r) => `${r.place}.${r.name}`).join(' '))
 console.log('resultados A:', rA, '| B:', rB)
 if (rA !== rB) fail('resultados distintos')
-await A.screenshot({ path: '/workspace/cochesai-mp-anfitrion.png' })
-await B.screenshot({ path: '/workspace/cochesai-mp-invitado.png' })
+// Capturas en la raíz del repo (las recoge el paso «Guardar capturas» de la CI); /workspace no existe en el runner
+await A.screenshot({ path: 'cochesai-mp-anfitrion.png' })
+await B.screenshot({ path: 'cochesai-mp-invitado.png' })
 await browser.close(); server.close()
 console.log(process.exitCode ? 'MULTIPLAYER FAILED' : 'MULTIPLAYER PASSED')
