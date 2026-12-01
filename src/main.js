@@ -113,7 +113,7 @@ export function mountCoches(root) {
     if (!net?.isHost) return
     await game.audio.ensure().catch(() => {})
     const grid = netGrid(net.players, Math.max(net.players.length, Math.min(6, net.players.length + ui.botCount)), ui.difficulty)
-    const m = { t: 'start', track: trackId, tod: game.timeOfDay, grid, startAt: performance.now() + 4800, difficulty: ui.difficulty, laps: extra.laps || getTrack(trackId).laps }
+    const m = { t: 'start', track: trackId, tod: game.timeOfDay, grid, startAt: performance.now() + 6500, difficulty: ui.difficulty, laps: extra.laps || getTrack(trackId).laps }
     net.racing = true
     net.broadcast(m)
     startNetRace(m)

@@ -31,6 +31,13 @@ function loadGltf(lod) {
   return _gltfP[k]
 }
 
+/** Descarga y prepara los dos GLB ya en el menú: así en la parrilla el cambio a la carrocería realista
+ *  ocurre antes del primer fotograma y no a mitad de la cuenta atrás (congelones justo en el «¡YA!»). */
+export function preloadRealCars() {
+  if (!realCarsEnabled()) return
+  for (const lod of [false, true]) loadGltf(lod).catch(() => {})
+}
+
 const isPaint = (m, meshName) => /color1|paint/i.test(m?.name || '') && !/interior|seat/i.test(meshName || '')
 
 /**

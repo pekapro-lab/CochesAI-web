@@ -54,7 +54,13 @@ const sA = await A.evaluate(() => window.__COCHES__.raceStartedHost)
 const sB = await B.evaluate(() => window.__COCHES__.raceStartedHost)
 const off = await B.evaluate(() => ({ off: window.__COCHES_APP__.net.clockOffset, rtt: window.__COCHES_APP__.net.rtt }))
 console.log(`salida: diferencia ${Math.abs(sA - sB).toFixed(0)} ms (rtt ${off.rtt?.toFixed(1)} ms)`)
-if (Math.abs(sA - sB) > 200) fail('salida no sincronizada')
+// Cada página detecta el «¡YA!» en su primer fotograma tras la hora acordada, así que la diferencia
+// puede ser de hasta un fotograma (con swiftshader y dos páginas, 300-400 ms). Tolerancia: 200 ms + el
+// fotograma más lento medido ahora en cualquiera de las dos. Un desfase real de segundos sigue fallando.
+const frameMs = (p) => p.evaluate(() => new Promise((res) => { let n = 0; const t0 = performance.now(); const f = () => { if (++n >= 6) res((performance.now() - t0) / n); else requestAnimationFrame(f) }; requestAnimationFrame(f) }))
+const fr = Math.max(await frameMs(A), await frameMs(B))
+console.log(`fotograma ${fr.toFixed(0)} ms → tolerancia ${(200 + fr).toFixed(0)} ms`)
+if (Math.abs(sA - sB) > 200 + fr) fail('salida no sincronizada')
 const grid = await A.evaluate(() => window.__COCHES__.racers.map((r) => `${r.name}:${r.kind}`))
 const gridB = await B.evaluate(() => window.__COCHES__.racers.map((r) => `${r.name}:${r.kind}`))
 console.log('parrilla A', grid.join(', '), '| B', gridB.join(', '))

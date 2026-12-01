@@ -14,7 +14,7 @@ import { RaceMixin } from './RaceMixin.js'
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
 import { Garage } from './Garage.js'
 import { Effects } from './Effects.js'
-import { loadCarHdri, setRealCarEnv, showRealCar, updateRealSteer } from './RealCar.js'
+import { loadCarHdri, setRealCarEnv, showRealCar, updateRealSteer, preloadRealCars } from './RealCar.js'
 import { SURFACE_SYSTEM } from './surfaces.js'
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js'
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js'
@@ -137,6 +137,7 @@ export class Game {
     this.scene.environment = this.envMap
     this.scene.environmentIntensity = 0.4
     this.garage = new Garage(this)
+    preloadRealCars()
     loadCarHdri(this.renderer).then(() => setRealCarEnv(this.timeOfDay !== 'day')).catch((e) => console.warn('[realista] HDRI', e?.message || e))
     // Wider shadow camera so day shadows look good on track
     const sm = this.quality === 'alta' && !this.isIOS ? 2048 : 1024 // el tamaño sale de la calidad guardada
@@ -300,6 +301,10 @@ export class Game {
 
     if (this.quality === 'baja') this._applyQualityToCars()
     this.input.bind()
+    // Compila shaders y sube texturas YA, antes de la cuenta atrás: si no, el primer fotograma de
+    // la carrera congela la página (segundos en móviles lentos o sin GPU) justo encima del «¡YA!»
+    // y en red un coche salía 2-3 s tarde. Así el coste cae dentro del margen de carga.
+    try { this.renderer.compile(this.scene, this.camera); this._updateCamera?.(); this._render() } catch (e) { console.warn('precompilación', e) }
     this.state = 'countdown'
     this._countdown = 3
     // Net races: everyone's countdown ends at the host's startAt (elapsed 3.8 s = green)
@@ -551,14 +556,17 @@ export class Game {
       const elapsed = (performance.now() - this._countStartedAt) / 1000
       // 0-1:3, 1-2:2, 2-3:1, 3-3.8:YA, then race
       let show
-      if (elapsed < 1) show = 3
+      if (elapsed < 0) show = 4 // red: aún dentro del margen de carga del anfitrión
+      else if (elapsed < 1) show = 3
       else if (elapsed < 2) show = 2
       else if (elapsed < 3) show = 1
       else if (elapsed < 3.8) show = 0
       else show = -1
       if (show !== this._countShown) {
         this._countShown = show
-        if (show > 0) {
+        if (show === 4) {
+          this.ui.showCountdown('…')
+        } else if (show > 0) {
           this.ui.showCountdown(String(show))
           if (!this._musicCountdown) this.audio.beep(520, 0.1)
         } else if (show === 0) {
